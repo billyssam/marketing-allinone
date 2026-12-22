@@ -78,6 +78,19 @@ async function clearGrant(db: SupabaseClient, channels: string[], appId: string,
   const before = new Date(subject.at * 1000).toISOString();
   const after = new Date((subject.at + 1) * 1000).toISOString();
   const table = () => db.from('channel_connections');
+  // The write itself is conditional. A late callback cannot erase a newer grant.
+  // Preserve the owner's channel selection and drafts, clear provider data only.
+  let update = table().update({ status: 'pending', access_token: null, refresh_token: null,
+    external_id: null, expires_at: null, scopes: null, metadata: { disconnectedAt: new Date(subject.at * 1000 + 999).toISOString() } })
+    .in('channel_id', channels).eq('metadata->>metaAppId', appId)
+    .eq('metadata->>metaAppUserId', subject.id)
+    .or('metadata->>connectedAt.lt.' + before +
+      ',and(metadata->>grantAttempt.not.is.null,metadata->>connectedAt.lt.' + after + ')');
+  if (channels[0] === 'threads') update = update.or(
+    'external_id.eq.' + subject.id + ',and(status.eq.pending,external_id.is.null,metadata->>grantAttempt.not.is.null)');
+  const result = await update;
+  if (result.error) throw new Error('cleanup_failed');
+  // A legacy row unrelated to this login must not prevent revoking known grants.
   // No guessing from a Page ID or business account ID when old connections lack a subject.
   let check = table().select('id', { head: true, count: 'exact' })
     .in('channel_id', channels)
@@ -89,16 +102,6 @@ async function clearGrant(db: SupabaseClient, channels: string[], appId: string,
   const legacy = await check;
   if (legacy.error || legacy.count == null) throw new Error('mapping_check_failed');
   if (legacy.count) return false;
-
-  // The write itself is conditional. A late callback cannot erase a newer grant.
-  // Preserve the owner's channel selection and drafts, clear provider data only.
-  let update = table().update({ status: 'pending', access_token: null, refresh_token: null,
-    external_id: null, expires_at: null, scopes: null, metadata: {} })
-    .in('channel_id', channels).eq('metadata->>metaAppId', appId)
-    .eq('metadata->>metaAppUserId', subject.id).lt('metadata->>connectedAt', before);
-  if (channels[0] === 'threads') update = update.eq('external_id', subject.id);
-  const result = await update;
-  if (result.error) throw new Error('cleanup_failed');
   const left = await table().select('id', { head: true, count: 'exact' })
     .in('channel_id', channels).eq('metadata->>metaAppId', appId)
     .eq('metadata->>metaAppUserId', subject.id).lt('metadata->>connectedAt', after);

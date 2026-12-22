@@ -5,6 +5,7 @@ import { oauthConfigOf, redirectUriFor } from '@shared/channels/oauth-config';
 import { metaSubject } from '@shared/channels/meta-subject';
 import { verifyOAuthIdentity } from '@shared/channels/oauth-identity';
 import { saveVerifiedConnection } from '@shared/channels/save-connection';
+import { saveMetaConnection } from '@shared/channels/save-meta-connection';
 import { appOrigin } from '@shared/request-origin';
 import { exchangeSocialCode, threadsIdentity } from '@shared/channels/social-oauth';
 import { FACEBOOK_SELECTION_COOKIE, FACEBOOK_SELECTION_PATH, sealFacebookSelection } from '@shared/channels/facebook-selection';
@@ -82,18 +83,28 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
         response.headers.set('Referrer-Policy', 'no-referrer');
         return clearNonce(response);
       }
-      const identity = channel === 'threads'
-        ? await threadsIdentity(token.accessToken, token.subjectId)
-        : await verifyOAuthIdentity(channel, token.accessToken);
-      const subject = await metaSubject(channel === 'threads'
-        ? { channel, clientId, verifiedExternalId: identity.externalId }
-        : { channel, clientId, userAccessToken: token.accessToken, targetId: identity.externalId });
-      const saved = await saveVerifiedConnection(admin, {
+      const verifyGrant = async () => {
+        const identity = channel === 'threads'
+          ? await threadsIdentity(token.accessToken, token.subjectId)
+          : await verifyOAuthIdentity(channel, token.accessToken);
+        const subject = await metaSubject(channel === 'threads'
+          ? { channel, clientId, verifiedExternalId: identity.externalId }
+          : { channel, clientId, userAccessToken: token.accessToken, targetId: identity.externalId });
+        return { identity, subject };
+      };
+      const { identity, subject } = await verifyGrant();
+      const saved = await saveMetaConnection(admin, {
         ...rows, external_id: identity.externalId,
         access_token: token.accessToken, refresh_token: null,
         expires_at: new Date(token.issuedAt + token.expiresIn * 1000).toISOString(),
-        metadata: { ...metadata, tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn,
+        metadata: { ...metadata, connectedAt: new Date(token.issuedAt).toISOString(),
+          tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn,
           ...subject, ...(channel === 'threads' ? { permissionMode: 'read' } : {}) },
+      }, async () => {
+        const current = await verifyGrant();
+        return current.identity.externalId === identity.externalId
+          && current.subject.metaAppId === subject.metaAppId
+          && current.subject.metaAppUserId === subject.metaAppUserId;
       });
       if (!saved) { await logFail('연결 정보 저장 실패'); return back('error=connect_failed'); }
       return back(`connected=${channel}`);

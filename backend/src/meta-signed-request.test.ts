@@ -78,17 +78,19 @@ test('Threads는 같은 앱과 승인 계정의 기존 연결만 해제하고 �
   const resp = await metaCallback(form(good), 'threads', 'data-deletion', f.db, env);
   assert.equal(resp.status, 200);
   assert.equal(resp.headers.get('cache-control'), 'no-store');
-  assert.deepEqual(f.calls.map(x => x.method), ['HEAD', 'PATCH', 'HEAD']);
-  const { filter, body } = f.calls[1];
+  assert.deepEqual(f.calls.map(x => x.method), ['PATCH', 'HEAD', 'HEAD']);
+  const { filter, body } = f.calls[0];
   assert.equal(filter.get('channel_id'), 'in.(threads)');
   assert.equal(filter.get('metadata->>metaAppId'), 'eq.100');
   assert.equal(filter.get('metadata->>metaAppUserId'), 'eq.' + id);
-  assert.equal(filter.get('external_id'), 'eq.' + id);
-  assert.equal(filter.get('metadata->>connectedAt'), 'lt.' + new Date(at * 1000).toISOString());
+  const conditions = filter.getAll('or');
+  assert.ok(conditions[1].includes('external_id.eq.' + id + ',and(status.eq.pending'));
+  assert.ok(conditions[0].includes('metadata->>connectedAt.lt.' + new Date(at * 1000).toISOString()));
+  assert.ok(conditions[0].includes('metadata->>grantAttempt.not.is.null'));
   assert.equal(f.calls[2].filter.get('metadata->>connectedAt'), 'lt.' + new Date((at + 1) * 1000).toISOString());
-  assert.equal(f.calls[0].filter.getAll('or').length, 4);
+  assert.equal(f.calls[1].filter.getAll('or').length, 4);
   assert.deepEqual(body, { status: 'pending', access_token: null, refresh_token: null, external_id: null,
-    expires_at: null, scopes: null, metadata: {} });
+    expires_at: null, scopes: null, metadata: { disconnectedAt: new Date(at * 1000 + 999).toISOString() } });
   const result = await resp.json();
   const url = new URL(result.url);
   assert.equal(url.origin, env.NEXT_PUBLIC_APP_URL);
@@ -105,9 +107,9 @@ test('Facebook 로그인 권한은 같은 앱을 명시한 Instagram에만 함�
       body: JSON.stringify({ signed_request: sign(claim, config.FACEBOOK_APP_SECRET) }) });
     const result = await metaCallback(request, 'facebook', 'deauthorize', f.db, config);
     assert.deepEqual(await result.json(), { success: true });
-    assert.equal(f.calls[1].filter.get('channel_id'), shared ? 'in.(facebook,instagram)' : 'in.(facebook)');
-    assert.equal(f.calls[1].filter.get('metadata->>metaAppUserId'), 'eq.' + id);
-    assert.equal(f.calls[1].filter.has('external_id'), false);
+    assert.equal(f.calls[0].filter.get('channel_id'), shared ? 'in.(facebook,instagram)' : 'in.(facebook)');
+    assert.equal(f.calls[0].filter.get('metadata->>metaAppUserId'), 'eq.' + id);
+    assert.equal(f.calls[0].filter.has('external_id'), false);
   }
 });
 test('Instagram은 다른 앱의 연결을 건드리지 않으며 중복 요청도 같은 조건으로 처리한다', async () => {
@@ -115,8 +117,8 @@ test('Instagram은 다른 앱의 연결을 건드리지 않으며 중복 요청�
   for (let i = 0; i < 2; i++) {
     const response = await metaCallback(form(sign(claim, env.META_APP_SECRET)), 'meta', 'data-deletion', f.db, env);
     assert.equal(response.status, 200);
-    assert.equal(f.calls[i * 3 + 1].filter.get('channel_id'), 'in.(instagram)');
-    assert.equal(f.calls[i * 3 + 1].filter.get('metadata->>metaAppId'), 'eq.102');
+    assert.equal(f.calls[i * 3].filter.get('channel_id'), 'in.(instagram)');
+    assert.equal(f.calls[i * 3].filter.get('metadata->>metaAppId'), 'eq.102');
   }
 });
 test('매핑 누락·저장 실패·처리 미확인에는 완료 증빙을 발급하지 않는다', async () => {
@@ -125,7 +127,10 @@ test('매핑 누락·저장 실패·처리 미확인에는 완료 증빙을 발�
     const result = await metaCallback(form(good), 'threads', 'data-deletion', f.db, env);
     assert.equal(result.status, opts.legacy || opts.remaining ? 409 : 503);
     assert.doesNotMatch(await result.text(), /confirmation_code|hidden error/);
-    if (opts.legacy || opts.headError) assert.equal(f.calls.length, 1);
+    if (opts.legacy || opts.headError) {
+      assert.equal(f.calls.length, 2);
+      assert.equal(f.calls[0].method, 'PATCH');
+    }
   }
 });
 
