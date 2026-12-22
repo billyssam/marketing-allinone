@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { verifyBoundOAuthState } from '@shared/channels/oauth-state';
 import { createClient, createServiceClient } from '@/lib/supabase/server';
-import { FACEBOOK_GRAPH_BASE, oauthConfigOf, redirectUriFor } from '@shared/channels/oauth-config';
+import { oauthConfigOf, redirectUriFor } from '@shared/channels/oauth-config';
+import { metaSubject } from '@shared/channels/meta-subject';
 import { verifyOAuthIdentity } from '@shared/channels/oauth-identity';
 import { saveVerifiedConnection } from '@shared/channels/save-connection';
 import { appOrigin } from '@shared/request-origin';
@@ -84,26 +85,15 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
       const identity = channel === 'threads'
         ? await threadsIdentity(token.accessToken, token.subjectId)
         : await verifyOAuthIdentity(channel, token.accessToken);
-      let metaAppUserId: string | undefined;
-      if (channel === 'instagram') {
-        // The Facebook Login subject used for data deletion is distinct from
-        // the Instagram professional account that receives content.
-        const subjectResponse = await fetch(`${FACEBOOK_GRAPH_BASE}/me?fields=id`, {
-          headers: { Authorization: `Bearer ${token.accessToken}` }, signal: AbortSignal.timeout(10_000),
-          redirect: 'error', cache: 'no-store',
-        });
-        const subject = await subjectResponse.json();
-        if (!subjectResponse.ok || subject?.error || typeof subject?.id !== 'string' || !/^\d+$/.test(subject.id)) {
-          throw new Error('앱 사용자 식별자를 확인하지 못했습니다.');
-        }
-        metaAppUserId = subject.id;
-      }
+      const subject = await metaSubject(channel === 'threads'
+        ? { channel, clientId, verifiedExternalId: identity.externalId }
+        : { channel, clientId, userAccessToken: token.accessToken, targetId: identity.externalId });
       const saved = await saveVerifiedConnection(admin, {
         ...rows, external_id: identity.externalId,
         access_token: token.accessToken, refresh_token: null,
         expires_at: new Date(token.issuedAt + token.expiresIn * 1000).toISOString(),
         metadata: { ...metadata, tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn,
-          ...(metaAppUserId ? { metaAppUserId } : { permissionMode: 'read' }) },
+          ...subject, ...(channel === 'threads' ? { permissionMode: 'read' } : {}) },
       });
       if (!saved) { await logFail('연결 정보 저장 실패'); return back('error=connect_failed'); }
       return back(`connected=${channel}`);

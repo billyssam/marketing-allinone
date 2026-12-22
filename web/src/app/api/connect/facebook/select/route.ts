@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { oauthConfigOf } from '@shared/channels/oauth-config';
+import { metaSubject } from '@shared/channels/meta-subject';
 import { saveVerifiedConnection } from '@shared/channels/save-connection';
 import { appOrigin, sameOriginRequest } from '@shared/request-origin';
 import { facebookPages, verifyFacebookPage } from '@shared/channels/social-oauth';
@@ -10,15 +11,16 @@ export const runtime = 'nodejs';
 
 async function context(req: NextRequest) {
   const cfg = oauthConfigOf('facebook');
+  const clientId = cfg && process.env[cfg.clientIdEnv];
   const secret = cfg && process.env[cfg.clientSecretEnv];
-  if (!secret) return null;
+  if (!clientId || !secret) return null;
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
   const { data: store } = await supabase.from('stores').select('id').eq('owner_id', user.id).maybeSingle();
   if (!store) return null;
   const pending = openFacebookSelection(req.cookies.get(FACEBOOK_SELECTION_COOKIE)?.value ?? '', secret, user.id, store.id);
-  return pending ? { supabase, store, pending } : null;
+  return pending ? { supabase, store, pending, clientId } : null;
 }
 function back(req: NextRequest, query: string) {
   const response = NextResponse.redirect(new URL(`/channels?${query}`, appOrigin(req)), 303);
@@ -66,11 +68,13 @@ export async function POST(req: NextRequest) {
     if (!page) return back(req, 'error=connect_failed');
     await verifyFacebookPage(page);
     const token = ctx.pending.token;
+    const subject = await metaSubject({ channel: 'facebook', clientId: ctx.clientId,
+      userAccessToken: token.accessToken, targetId: page.id });
     const saved = await saveVerifiedConnection(ctx.supabase, {
       store_id: ctx.store.id, channel_id: 'facebook', status: 'connected', external_id: page.id,
       access_token: page.accessToken, refresh_token: null,
       expires_at: new Date(token.issuedAt + token.expiresIn * 1000).toISOString(),
-      metadata: { connectedAt: new Date().toISOString(), via: 'facebook', identityVerified: true,
+      metadata: { connectedAt: new Date().toISOString(), via: 'facebook', identityVerified: true, ...subject,
         permissionMode: 'read', tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn },
     });
     return back(req, saved ? 'connected=facebook' : 'error=connect_failed');
