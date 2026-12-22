@@ -71,6 +71,7 @@ function provider(...values: unknown[]) {
     const value = values.shift();
     assert.notEqual(value, undefined, 'unexpected provider request');
     if (value instanceof Error) throw value;
+    if (value instanceof Response) return value;
     return typeof value === 'number' ? new Response('{}', { status: value }) : Response.json(value);
   }) as typeof fetch;
   return { fetcher, calls };
@@ -151,6 +152,30 @@ test('Threads exchanges code using its own app and checks short-token account id
   assert.equal(mock.calls[1].url.searchParams.get('grant_type'), 'th_exchange_token');
   assert.deepEqual(await threadsIdentity(token.accessToken, token.subjectId, mock.fetcher), { externalId: '789' });
   await assert.rejects(threadsIdentity(token.accessToken, token.subjectId, provider({ id: '999' }).fetcher));
+});
+
+const threadsArgs = { clientId: 'app', secret: 'test-only', code: 'code', redirectUri: 'https://app.test/callback' };
+test('Threads preserves the original decimal ID through token exchange and profile comparison', async () => {
+  const id = '9007199254740993';
+  const mock = provider(
+    new Response(`{"access_token":"short","user_id":${id}}`),
+    { access_token: 'long', expires_in: 5184000 },
+    { id }, new Response(`{"id":${id}}`), new Response('{"id":9007199254740992}'),
+  );
+  const token = await exchangeSocialCode('threads', OAUTH_CONFIG.threads!, threadsArgs, mock.fetcher);
+  assert.equal(token.subjectId, id);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await threadsIdentity(token.accessToken, token.subjectId, mock.fetcher), { externalId: id });
+  }
+  await assert.rejects(threadsIdentity(token.accessToken, token.subjectId, mock.fetcher), ReconnectRequired);
+});
+
+test('Threads rejects malformed IDs before requesting long-lived credentials', async () => {
+  for (const raw of ['null', 'true', '["123"]', '{}', '-1', '1.0', '1e3', '" 12"', '"12x"', '123.00000000000000001']) {
+    const mock = provider(new Response(`{"access_token":"short","user_id":${raw}}`), { access_token: 'long', expires_in: 3600 });
+    await assert.rejects(exchangeSocialCode('threads', OAUTH_CONFIG.threads!, threadsArgs, mock.fetcher));
+    assert.equal(mock.calls.length, 1);
+  }
 });
 
 test('Facebook also obtains a long-lived user token before selecting Page tokens', async () => {

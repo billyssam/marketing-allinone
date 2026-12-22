@@ -22,11 +22,22 @@ export function socialConnectionUsable(connection: { channel_id?: string; status
     && Number.isFinite(expires) && expires > now;
 }
 
+// Threads can send an unquoted 64-bit ID. The Node 22+ reviver exposes the
+// original JSON token even after converting the number would lose precision.
+function threadsId(key: string, value: unknown, context?: { source?: string }): unknown {
+  if ((key !== 'user_id' && key !== 'id') || typeof value !== 'number') return value;
+  const raw = context?.source;
+  if (!raw || !/^\d+$/.test(raw)) throw new Error('Invalid Threads ID');
+  return raw;
+}
+
 /** Never propagate provider bodies, request URLs, or fetch errors containing credentials. */
 async function json(url: string, init: RequestInit, fetcher: typeof fetch): Promise<any> {
   try {
     const response = await fetcher(url, { ...init, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000) });
-    const body = await response.json();
+    const body = url.startsWith(THREADS_GRAPH_BASE + '/')
+      ? JSON.parse(await response.text(), threadsId)
+      : await response.json();
     const google = url === OAUTH_CONFIG.google_business!.tokenUrl;
     if (google ? response.status === 400 && body?.error === 'invalid_grant'
       : response.status === 401 || (response.status === 400 && body?.error?.code === 190)) throw new ReconnectRequired();
@@ -79,6 +90,11 @@ export async function exchangeSocialCode(channel: 'facebook' | 'threads' | 'inst
       redirect_uri: args.redirectUri, grant_type: 'authorization_code' }),
   }, fetcher);
   const initial = accessToken(short.access_token);
+  let subjectId: string | undefined;
+  if (channel === 'threads') {
+    if (typeof short.user_id !== 'string' || !/^\d+$/.test(short.user_id)) throw new Error('Threads 계정을 확인하지 못했습니다');
+    subjectId = short.user_id;
+  }
   const url = new URL(channel === 'threads' ? `${THREADS_GRAPH_BASE}/access_token` : cfg.tokenUrl);
   url.searchParams.set('grant_type', channel === 'threads' ? 'th_exchange_token' : 'fb_exchange_token');
   url.searchParams.set('client_secret', args.secret);
@@ -86,8 +102,6 @@ export async function exchangeSocialCode(channel: 'facebook' | 'threads' | 'inst
   url.searchParams.set(channel === 'threads' ? 'access_token' : 'fb_exchange_token', initial);
   // Provider-documented GET exchange. URL never leaves this server helper or enters errors/logs.
   const long = await json(url.toString(), { method: 'GET' }, fetcher);
-  const subjectId = channel === 'threads' ? String(short.user_id ?? '') : undefined;
-  if (channel === 'threads' && !/^\d+$/.test(subjectId!)) throw new Error('Threads 계정을 확인하지 못했습니다');
   return { accessToken: accessToken(long.access_token), expiresIn: duration(long.expires_in), issuedAt: Date.now(), subjectId };
 }
 

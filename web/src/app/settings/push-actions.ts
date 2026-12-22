@@ -1,29 +1,39 @@
 'use server';
 
 import { createClient } from '@/lib/supabase/server';
+import { pushEndpointState, type BrowserPushDevice, type PushStatus } from '@shared/push-state';
 import {
-  MAX_PUSH_DEVICES, matchesPushPublicKey, parsePushSubscription, samePushSubscription,
-  selectPushSubscriptions, verifiedPushList, type PushSubscriptionRecord,
+  MAX_PUSH_DEVICES, matchesPushPublicKey, parsePushSubscription,
+  selectPushSubscriptions, verifiedPushList,
 } from '@shared/push-subscription';
 
-export type PushSub = PushSubscriptionRecord & { applicationKey: string };
+export type PushSub = BrowserPushDevice;
 
-type Status = { ok: false } | { ok: true; ownerId: string; saved: boolean; currentKey: boolean };
 type Result = { ok: boolean; error?: string };
 const changed = { ok: false, error: '계정 또는 알림 설정이 바뀌었어요. 새로고침 후 다시 확인해주세요.' };
 
+function completeList(raw: unknown) {
+  const { subscriptions, rejected } = selectPushSubscriptions(raw);
+  // Selection deduplicates for delivery. Never silently discard conflicting records during an edit.
+  if (rejected || (raw != null && (!Array.isArray(raw) || raw.length !== subscriptions.length))) return null;
+  return subscriptions;
+}
+
 /** Compare on the server. Never return other devices' endpoints, keys or auth secrets. */
-export async function devicePushStatus(sub: PushSub | null): Promise<Status> {
+export async function devicePushStatus(sub: PushSub | null): Promise<PushStatus> {
   const valid = parsePushSubscription(sub);
   if (sub && !valid) return { ok: false };
   const supabase = await createClient();
   const { data: { user }, error } = await supabase.auth.getUser();
   if (error || !user) return { ok: false };
-  const { subscriptions } = selectPushSubscriptions(user.user_metadata?.push_subs);
+  const subscriptions = completeList(user.user_metadata?.push_subs);
+  if (!subscriptions) return { ok: false };
+  const state = valid && pushEndpointState(subscriptions, valid);
+  if (state === 'conflict') return { ok: false };
   return {
     ok: true,
     ownerId: user.id,
-    saved: !!valid && subscriptions.some((s) => samePushSubscription(s, valid)),
+    saved: state === 'saved',
     currentKey: matchesPushPublicKey(sub?.applicationKey, process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY),
   };
 }
@@ -38,11 +48,11 @@ async function changeDevice(sub: PushSub, ownerId: string, remove: boolean): Pro
   const { data: { user }, error } = await supabase.auth.getUser();
   if (error || !user || user.id !== ownerId) return changed;
 
-  const { subscriptions, rejected } = selectPushSubscriptions(user.user_metadata?.push_subs);
-  if (rejected) return changed;
-  const previous = subscriptions.find((s) => s.endpoint === valid.endpoint);
-  if (remove && previous && !samePushSubscription(previous, valid)) return changed;
-  if (remove && !previous) {
+  const subscriptions = completeList(user.user_metadata?.push_subs);
+  if (!subscriptions) return changed;
+  const state = pushEndpointState(subscriptions, valid);
+  if (state === 'conflict') return changed;
+  if (remove && state === 'missing') {
     // A retry after a lost response must still see a complete saved device list.
     return verifiedPushList(user, ownerId, subscriptions) ? { ok: true } : changed;
   }

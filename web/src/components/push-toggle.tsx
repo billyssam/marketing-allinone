@@ -2,7 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { savePushSubscription, removePushSubscription, devicePushStatus, type PushSub } from '@/app/settings/push-actions';
-import { bounded } from '@shared/push-state';
+import {
+  bounded, pushDeviceAction, pushRemovalAction, requestPushPermission, sameDevice, type PendingPushSave,
+} from '@shared/push-state';
 
 /**
  * 아침 알림 켜기 — 카톡봇 자리를 대신하는 모바일 진입점.
@@ -32,16 +34,19 @@ function browserRecord(sub: PushSubscription): PushSub {
   };
 }
 
-function sameDevice(left: PushSub, right: PushSub) {
-  return left.endpoint === right.endpoint && left.keys.auth === right.keys.auth &&
-    left.keys.p256dh === right.keys.p256dh && left.applicationKey === right.applicationKey;
-}
+const unverifiedDevice = '이 계정에 등록된 기기인지 확인할 수 없어요. 알림을 처음 켠 계정에서 확인한 뒤 상태를 다시 확인해주세요.';
 
-async function unsubscribeDevice(manager: PushManager, expected: PushSub) {
+async function removeDevice(manager: PushManager, expected: PushSub, ownerId: string) {
   const sub = await bounded(manager.getSubscription());
-  if (!sub) return;
-  if (!sameDevice(expected, browserRecord(sub))) throw new Error('구독 변경');
-  if (!await bounded(sub.unsubscribe()) || await bounded(manager.getSubscription())) throw new Error('해제 실패');
+  if (sub && !sameDevice(expected, browserRecord(sub))) throw new Error('구독 변경');
+  const removed = await bounded(removePushSubscription(expected, ownerId));
+  if (!removed.ok) throw new Error('저장된 구독 해제 실패');
+  const status = await bounded(devicePushStatus(expected));
+  const current = await bounded(manager.getSubscription());
+  const action = pushRemovalAction(ownerId, status, expected, current && browserRecord(current));
+  if (action === 'done') return;
+  if (!sub || !current || action !== 'unsubscribe') throw new Error('계정 또는 구독 변경');
+  if (!await bounded(current.unsubscribe()) || await bounded(manager.getSubscription())) throw new Error('해제 실패');
 }
 
 export function PushToggle({ publicKey, emphasize = false }: { publicKey?: string; emphasize?: boolean }) {
@@ -53,6 +58,7 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
   const [reload, setReload] = useState(0);
   const owner = useRef('');
   const active = useRef<PushSub | null>(null);
+  const pending = useRef<PendingPushSave | null>(null);
 
   useEffect(() => {
     setState('loading');
@@ -86,14 +92,22 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
         const sub = browser && browserRecord(browser);
         const status = await bounded(devicePushStatus(sub));
         if (!alive) return;
-        if (!status.ok) throw new Error('구독 조회 실패');
+        if (!status.ok || (owner.current && status.ownerId !== owner.current)) throw new Error('구독 조회 실패');
         owner.current = status.ownerId;
-        const enabled = sub && status.saved && status.currentKey && Notification.permission === 'granted';
+        const action = pushDeviceAction(owner.current, status, sub, pending.current);
+        if (action === 'unverified' || action === 'changed') {
+          setErr(unverifiedDevice);
+          setState('unknown');
+          return;
+        }
+        const enabled = action === 'use' && Notification.permission === 'granted';
         if (enabled) active.current = sub;
-        if (status.saved && !status.currentKey) setErr('알림 연결 키가 바뀌었어요. 다시 켜서 연결해주세요.');
+        if (action !== 'retry-save') pending.current = null;
+        if (action === 'retry-save') setErr('이 기기의 저장이 끝나지 않았어요. 알림 켜기로 다시 저장해주세요.');
+        if (action === 'rotate') setErr('알림 연결 키가 바뀌었어요. 다시 켜서 연결해주세요.');
         setState(enabled ? 'on' : 'off');
       })
-      .catch(() => { if (alive) { setState('unknown'); setErr('알림 저장 상태를 확인하지 못했어요.'); } });
+      .catch(() => { if (alive) { setState('unknown'); setErr('현재 계정의 알림 설정을 확인하지 못했어요. 계정을 확인하고 새로고침해주세요.'); } });
     return () => { alive = false; };
   }, [publicKey, reload]);
 
@@ -105,55 +119,76 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
     setBusy(true);
     setErr('');
     try {
-      let perm = Notification.permission;
+      const ownerId = owner.current;
+      let perm: NotificationPermission | 'unanswered' = Notification.permission;
       if (perm === 'default') {
         setPermissionPending(true);
         try {
-          perm = await bounded(Notification.requestPermission(), 30_000);
-        } catch {
-          setErr('알림 허용 응답을 받지 못했어요. 브라우저 알림 허용 창을 확인한 뒤 다시 눌러주세요.');
-          return;
+          perm = await requestPushPermission(() => Notification.requestPermission());
         } finally {
           setPermissionPending(false);
         }
       }
-      if (perm !== 'granted') {
-        setState(perm === 'denied' ? 'denied' : 'off');
+      if (perm !== 'granted' || Notification.permission !== 'granted') {
+        if (perm === 'denied' || Notification.permission === 'denied') setState('denied');
+        else {
+          setErr(perm === 'unanswered'
+            ? '이 창에서 허용 응답을 받지 못했어요. 사이트 알림 설정을 확인한 뒤 상태를 다시 확인해주세요.'
+            : '알림 허용을 마치지 않았어요. 상태를 다시 확인한 뒤 알림 켜기를 눌러주세요.');
+          setState('unknown');
+        }
         return;
       }
       const manager = (await bounded(navigator.serviceWorker.ready)).pushManager;
       const existing = await bounded(manager.getSubscription());
       const current = existing && browserRecord(existing);
       const status = await bounded(devicePushStatus(current));
-      if (!status.ok || status.ownerId !== owner.current) throw new Error('계정 변경');
+      const action = pushDeviceAction(ownerId, status, current, pending.current);
+      if (action === 'changed') throw new Error('계정 변경');
+      if (action === 'unverified') {
+        setState('unknown');
+        setErr(unverifiedDevice);
+        return;
+      }
 
       let device = current;
-      // Do not re-use a subscription from another account or a previous VAPID key.
-      if (current && (!status.saved || !status.currentKey)) {
-        if (status.saved) {
-          const removed = await bounded(removePushSubscription(current, status.ownerId));
-          if (!removed.ok) throw new Error('기존 기기 해제 실패');
+      if (current && action === 'rotate') {
+        active.current = current;
+        try {
+          await removeDevice(manager, current, ownerId);
+        } catch {
+          setState('cleanup');
+          setErr('이전 기기 연결을 해제하지 못했어요. 해제를 마친 뒤 다시 켜주세요.');
+          return;
         }
-        await unsubscribeDevice(manager, current);
+        active.current = null;
         device = null;
       }
       if (!device) {
+        // A different tab may have registered a device while the account was being checked.
+        if (await bounded(manager.getSubscription())) throw new Error('구독 변경');
         device = browserRecord(await bounded(manager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
         })));
         if (current && sameDevice(device, current)) throw new Error('이전 구독 재사용');
-        const saved = await bounded(savePushSubscription(device, status.ownerId));
+        pending.current = { ownerId, device };
+      }
+      if (action !== 'use') {
+        const saved = await bounded(savePushSubscription(device, ownerId));
         if (!saved.ok) {
           setState('unknown');
           setErr(saved.error ?? '저장하지 못했어요.');
           return;
         }
       }
+      const confirmed = await bounded(devicePushStatus(device));
       const browser = await bounded(manager.getSubscription());
-      if (!browser || !sameDevice(device, browserRecord(browser)) || Notification.permission !== 'granted') {
+      if (!browser || !sameDevice(device, browserRecord(browser)) || Notification.permission !== 'granted' ||
+        pushDeviceAction(ownerId, confirmed, device, null) !== 'use') {
         throw new Error('기기 구독 변경');
       }
+      pending.current = null;
       active.current = device;
       setState('on');
     } catch {
@@ -171,9 +206,7 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
       const device = active.current;
       if (!device) throw new Error('구독 상태 미확인');
       const manager = (await bounded(navigator.serviceWorker.ready)).pushManager;
-      const removed = await bounded(removePushSubscription(device, owner.current));
-      if (!removed.ok) throw new Error('저장된 구독 해제 실패');
-      await unsubscribeDevice(manager, device);
+      await removeDevice(manager, device, owner.current);
       active.current = null;
       setState('off');
     } catch {
@@ -217,6 +250,7 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
           알림이 차단돼 있어요
           <span className="block text-[12px] text-[var(--color-fg-3)]">브라우저의 이 사이트 설정에서 알림을 허용해주세요. 아이폰은 기기 설정 → 알림에서 홈 화면 앱을 확인해주세요.</span>
         </span>
+        <button type="button" className="btn-primary shrink-0" onClick={() => setReload((n) => n + 1)}>상태 다시 확인</button>
       </div>
     );
   }
@@ -228,6 +262,7 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
         <span className="block text-[12px] text-[var(--color-fg-3)]">
           {state === 'on' ? '이 기기의 알림 설정이 저장됐어요' : state === 'unknown' || state === 'cleanup' ? '' : '초안 준비 알림을 이 기기로 받아보세요. 알림 없이도 대시보드에서 확인할 수 있어요.'}
         </span>
+        {permissionPending && <span role="status" className="block text-[12px]">허용 창이 보이지 않으면 사이트 알림 설정을 확인해주세요. 30초 뒤에 상태를 다시 확인할 수 있어요.</span>}
         {err && <span role="alert" className="block text-[12px] text-[var(--color-bad)]">{err}</span>}
       </span>
       <button
