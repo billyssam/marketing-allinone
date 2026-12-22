@@ -32,6 +32,7 @@ const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPAB
   auth: { persistSession: false },
 });
 
+let stage = 'QA 준비·화면';
 const results: { name: string; ok: boolean; detail: string }[] = [];
 function check(name: string, ok: boolean, detail: string) {
   results.push({ name, ok, detail });
@@ -142,20 +143,35 @@ async function main(mine: ScreenOwner, other: ScreenOwner) {
     }
 
     // 동일 실행에서 생성한 두 QA 계정만 비교한다. 읽기 실패를 접근 차단으로 오판하지 않는다.
+    stage = '비교 QA 리뷰 조회';
     const sample = await sb.from('reviews').select('id,reply_sent_at')
       .eq('store_id', other.storeId).limit(1).single();
     if (sample.error || !sample.data?.id || sample.data.reply_sent_at !== null) throw new Error('비교할 QA 리뷰 없음');
-    const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY;
+    const anon = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? process.env.SUPABASE_ANON_KEY)?.trim();
     if (!anon) {
       check('매장별 리뷰 분리(RLS)', false, '검증용 공개 키 없음');
     } else {
       const client = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, anon, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
+      stage = 'QA RLS 로그인';
       const signed = await client.auth.signInWithPassword({ email: mine.email, password: mine.password });
-      if (signed.error || signed.data.user?.id !== mine.id || !signed.data.session) throw new Error('QA 로그인 확인 실패');
+      if (signed.error || !signed.data.user?.id || !signed.data.session) {
+        if (signed.error) stage += ' HTTP ' + (signed.error.status ?? 'unknown');
+        throw new Error('QA 로그인 확인 실패');
+      }
+      stage = 'QA 로그인 계정과 매장 소유자 대조';
+      const owners = await sb.from('stores').select('id,owner_id').in('id', [mine.storeId, other.storeId]);
+      const mineId = owners.data?.find(s => s.id === mine.storeId)?.owner_id;
+      const otherId = owners.data?.find(s => s.id === other.storeId)?.owner_id;
+      if (owners.error || !mineId || !otherId || mineId === otherId || signed.data.user.id !== mineId
+        || signed.data.session.user.id !== mineId || !signed.data.user.email
+        || signed.data.user.email.toLowerCase() !== mine.email.toLowerCase()
+        || (mine.id !== mineId || other.id !== otherId)) throw new Error('QA 소유자 불일치');
+      stage = 'QA 본인 리뷰 조회';
       const own = await client.from('reviews').select('id').eq('store_id', mine.storeId).limit(1).single();
       if (own.error || !own.data?.id) throw new Error('QA 본인 매장 확인 실패');
+      stage = '다른 QA 매장 리뷰 변경 차단·재조회';
       const denied = await client.from('reviews').update({ reply_sent_at: new Date().toISOString() })
         .eq('store_id', other.storeId).eq('id', sample.data.id).select('id');
       const after = await sb.from('reviews').select('id,reply_sent_at')
@@ -165,6 +181,7 @@ async function main(mine: ScreenOwner, other: ScreenOwner) {
       check('매장별 리뷰 분리(RLS)', blocked, blocked ? '다른 QA 매장 변경 없음' : '접근 차단 결과 확인 실패');
     }
 
+    stage = '완료 취소·정리';
     // ── D. 취소가 되는가 (새로고침 뒤에도) ─────────────────────────────
     // 카드에 '완료 취소' 버튼은 있지만, 완료한 리뷰는 정렬상 맨 뒤로 가서
     // 미답이 limit을 넘는 매장에선 **목록 밖으로 밀려 손이 닿지 않는다.**
@@ -201,6 +218,6 @@ async function main(mine: ScreenOwner, other: ScreenOwner) {
 }
 
 runScreen(sb, 'reply', main).catch(() => {
-  console.error('검증 실패 — QA 준비, 로그인, 화면 또는 정리 결과를 확인하세요.');
+  console.error(`검증 실패 — 마지막 단계 ${stage}. QA 정리 결과도 확인하세요.`);
   process.exitCode = 1;
 });

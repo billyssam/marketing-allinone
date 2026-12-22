@@ -137,6 +137,26 @@ test('A missing or altered owner marker, unexpected store, onboarding or DB fail
   }
 });
 
+test('An empty Auth deletion response succeeds only after the owner and store are confirmed gone', async () => {
+  for (const outcome of ['gone', 'still-present', 'wrong-id', 'unknown', 'store-left'] as const) {
+    const f = fakeClient();
+    const owner = screenOwners('dashboard', run)[0];
+    await runScreen(f.sb, 'dashboard', async () => {}, ['--keep'], run);
+    const admin = f.sb.auth.admin;
+    const del = admin.deleteUser.bind(admin);
+    admin.deleteUser = async (id: string) => {
+      if (outcome !== 'still-present') await del(id);
+      if (outcome === 'unknown') f.faults.failRead = true;
+      if (outcome === 'store-left') f.stores.set('left', {
+        id: 'left', owner_id: owner.id, name: 'left', onboarded_at: null,
+      });
+      return { data: { user: outcome === 'wrong-id' ? { id: 'wrong' } : {} }, error: null } as Awaited<ReturnType<typeof del>>;
+    };
+    if (outcome === 'gone') await cleanupScreenOwner(f.sb, owner);
+    else await assert.rejects(cleanupScreenOwner(f.sb, owner), outcome);
+  }
+});
+
 test('CI cleanup-only after an interruption is idempotent, never seeds accounts, and scopes to the same run', async () => {
   const f = fakeClient();
   await runScreen(f.sb, 'extension', async () => {}, ['--keep'], run);

@@ -80,9 +80,13 @@ function matchesOwner(owner: ScreenOwner, user: { id: string; email?: string; ap
 
 export async function cleanupScreenOwner(sb: SupabaseClient, owner: ScreenOwner) {
   const { data, error } = await sb.auth.admin.getUserById(owner.id);
-  if (error?.code === 'user_not_found') return;
-  if (error || !matchesOwner(owner, data.user)) throw new Error('검증 계정 소유권 확인 실패');
   const stores = () => sb.from('stores').select('id,owner_id,name,onboarded_at').eq('owner_id', owner.id).limit(2);
+  const requireNoStores = async () => {
+    const left = await stores();
+    if (left.error || left.data?.length !== 0) throw new Error('검증 매장 잔여 여부 확인 실패');
+  };
+  if (error?.code === 'user_not_found' && !data?.user) return requireNoStores();
+  if (error || !matchesOwner(owner, data.user)) throw new Error('검증 계정 소유권 확인 실패');
   const owned = await stores();
   if (owned.error || !owned.data || owned.data.length > 1) throw new Error('검증 매장 범위 확인 실패');
   const store = owned.data[0];
@@ -102,7 +106,12 @@ export async function cleanupScreenOwner(sb: SupabaseClient, owner: ScreenOwner)
     throw new Error('검증 계정 삭제 직전 재확인 실패');
   }
   const deleted = await sb.auth.admin.deleteUser(owner.id);
-  if (deleted.error || deleted.data.user?.id !== owner.id) throw new Error('검증 계정 정리 실패');
+  const returnedId = deleted.data?.user?.id;
+  if (deleted.error || (returnedId != null && returnedId !== owner.id)) throw new Error('검증 계정 정리 실패');
+  // A successful response may not echo a user. Require independent proof even when it does.
+  const after = await sb.auth.admin.getUserById(owner.id);
+  if (after.error?.code !== 'user_not_found' || after.data?.user) throw new Error('검증 계정 삭제 확인 실패');
+  await requireNoStores();
 }
 
 export async function runScreen(sb: SupabaseClient, suite: Suite,

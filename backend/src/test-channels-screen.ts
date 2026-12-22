@@ -103,10 +103,15 @@ async function main(owner: ScreenOwner) {
     }
 
     // ⑤ 모바일은 설치 없이 쓰고, PC 설치 안내에는 실제 파일이 있어야 한다.
+    // 확장 감지가 끝나야 안내와 링크가 함께 나타난다. 초기 화면 문자열을 재사용하지 않는다.
+    const guide = page.getByRole('link', { name: '설치 방법 보기', exact: true });
+    await guide.waitFor({ state: 'visible', timeout: 15_000 });
+    const mobileHelp = page.locator('main p').filter({ hasText: /휴대폰에서는 초안을 복사/ })
+      .filter({ hasText: /확장은 설치하지 않아도 됩니다/ });
     check('모바일은 확장 없이 직접 게시할 수 있다',
-      /휴대폰에서는 초안을 복사/.test(screen) && /확장은 설치하지 않아도 됩니다/.test(screen),
+      await mobileHelp.isVisible(),
       '복사 경로와 선택 설치 안내');
-    await page.getByRole('link', { name: '설치 방법 보기' }).click();
+    await guide.click();
     await page.getByRole('link', { name: /PC 크롬 확장(?: \d+\.\d+\.\d+)? 내려받기/ }).waitFor({ state: 'visible' });
     const downloadHref = await page.getByRole('link', { name: /PC 크롬 확장(?: \d+\.\d+\.\d+)? 내려받기/ }).getAttribute('href');
     const downloadUrl = downloadHref ? new URL(downloadHref, BASE) : null;
