@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { savePushSubscription, removePushSubscription, savedPushEndpoints } from '@/app/settings/push-actions';
-import { bounded, devicePushEnabled } from '@shared/push-state';
+import { useEffect, useRef, useState } from 'react';
+import { savePushSubscription, removePushSubscription, devicePushStatus, type PushSub } from '@/app/settings/push-actions';
+import { bounded } from '@shared/push-state';
 
 /**
  * 아침 알림 켜기 — 카톡봇 자리를 대신하는 모바일 진입점.
@@ -14,12 +14,34 @@ import { bounded, devicePushEnabled } from '@shared/push-state';
  * 정직하게 알린다: iOS는 **홈 화면에 추가한 뒤에만** 알림을 받을 수 있다(Safari 제약).
  * 안 되는 걸 되는 것처럼 두면 사장님은 알림을 기다리다 서비스를 접는다.
  */
-type State = 'loading' | 'unsupported' | 'ios-needs-install' | 'off' | 'on' | 'denied';
+type State = 'loading' | 'unsupported' | 'ios-needs-install' | 'off' | 'on' | 'denied' | 'unknown' | 'cleanup';
 
 function urlBase64ToUint8Array(base64: string): Uint8Array {
   const padding = '='.repeat((4 - (base64.length % 4)) % 4);
   const raw = atob((base64 + padding).replace(/-/g, '+').replace(/_/g, '/'));
   return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+function browserRecord(sub: PushSubscription): PushSub {
+  const keys = sub.toJSON().keys;
+  const key = sub.options?.applicationServerKey;
+  return {
+    endpoint: sub.endpoint,
+    keys: { p256dh: keys?.p256dh ?? '', auth: keys?.auth ?? '' },
+    applicationKey: key ? btoa(String.fromCharCode(...new Uint8Array(key))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '',
+  };
+}
+
+function sameDevice(left: PushSub, right: PushSub) {
+  return left.endpoint === right.endpoint && left.keys.auth === right.keys.auth &&
+    left.keys.p256dh === right.keys.p256dh && left.applicationKey === right.applicationKey;
+}
+
+async function unsubscribeDevice(manager: PushManager, expected: PushSub) {
+  const sub = await bounded(manager.getSubscription());
+  if (!sub) return;
+  if (!sameDevice(expected, browserRecord(sub))) throw new Error('구독 변경');
+  if (!await bounded(sub.unsubscribe()) || await bounded(manager.getSubscription())) throw new Error('해제 실패');
 }
 
 export function PushToggle({ publicKey, emphasize = false }: { publicKey?: string; emphasize?: boolean }) {
@@ -28,7 +50,14 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
   const [permissionPending, setPermissionPending] = useState(false);
   const [err, setErr] = useState('');
 
+  const [reload, setReload] = useState(0);
+  const owner = useRef('');
+  const active = useRef<PushSub | null>(null);
+
   useEffect(() => {
+    setState('loading');
+    setErr('');
+    active.current = null;
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as { standalone?: boolean }).standalone === true;
@@ -42,7 +71,7 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
       setState('ios-needs-install');
       return;
     }
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
       setState('unsupported');
       return;
     }
@@ -52,16 +81,21 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
     }
     let alive = true;
     bounded(navigator.serviceWorker.ready)
-      .then((reg) => reg.pushManager.getSubscription())
-      .then(async (sub) => {
-        const saved = await bounded(savedPushEndpoints());
+      .then((reg) => bounded(reg.pushManager.getSubscription()))
+      .then(async (browser) => {
+        const sub = browser && browserRecord(browser);
+        const status = await bounded(devicePushStatus(sub));
         if (!alive) return;
-        setState(devicePushEnabled(sub?.endpoint, saved.endpoints, Notification.permission === 'granted') ? 'on' : 'off');
-        if (!saved.ok) setErr('알림 저장 상태를 확인하지 못했어요. 다시 켜서 확인해주세요.');
+        if (!status.ok) throw new Error('구독 조회 실패');
+        owner.current = status.ownerId;
+        const enabled = sub && status.saved && status.currentKey && Notification.permission === 'granted';
+        if (enabled) active.current = sub;
+        if (status.saved && !status.currentKey) setErr('알림 연결 키가 바뀌었어요. 다시 켜서 연결해주세요.');
+        setState(enabled ? 'on' : 'off');
       })
-      .catch(() => { if (alive) { setState('off'); setErr('알림 연결을 확인하지 못했어요. 다시 켜서 확인해주세요.'); } });
+      .catch(() => { if (alive) { setState('unknown'); setErr('알림 저장 상태를 확인하지 못했어요.'); } });
     return () => { alive = false; };
-  }, []);
+  }, [publicKey, reload]);
 
   async function enable() {
     if (!publicKey) {
@@ -71,44 +105,60 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
     setBusy(true);
     setErr('');
     try {
-      let perm: NotificationPermission;
-      setPermissionPending(true);
-      try {
-        // 인앱 브라우저가 허용 요청에 응답하지 않아도 버튼을 계속 잠그지 않는다.
-        perm = await bounded(Notification.requestPermission(), 30_000);
-      } catch {
-        setErr('알림 허용 응답을 받지 못했어요. 브라우저의 알림 허용 창을 확인한 뒤 다시 눌러주세요. 창이 보이지 않으면 일반 Chrome 또는 Safari에서 열어주세요.');
-        return;
-      } finally {
-        setPermissionPending(false);
+      let perm = Notification.permission;
+      if (perm === 'default') {
+        setPermissionPending(true);
+        try {
+          perm = await bounded(Notification.requestPermission(), 30_000);
+        } catch {
+          setErr('알림 허용 응답을 받지 못했어요. 브라우저 알림 허용 창을 확인한 뒤 다시 눌러주세요.');
+          return;
+        } finally {
+          setPermissionPending(false);
+        }
       }
       if (perm !== 'granted') {
         setState(perm === 'denied' ? 'denied' : 'off');
         return;
       }
-      const reg = await bounded(navigator.serviceWorker.ready);
-      const existing = await bounded(reg.pushManager.getSubscription());
-      const saved = await bounded(savedPushEndpoints());
-      if (!saved.ok) throw new Error('구독 확인 실패');
-      const sameOwner = existing && saved.endpoints.includes(existing.endpoint);
-      // 공유 기기에서 이전 계정의 구독을 새 계정에 그대로 붙이지 않는다.
-      if (existing && !sameOwner) await bounded(existing.unsubscribe());
-      const sub = (sameOwner ? existing : null) ?? await bounded(reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
-      }));
-      const json = sub.toJSON() as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
-      const res = await bounded(savePushSubscription({
-        endpoint: json.endpoint ?? '',
-        keys: { p256dh: json.keys?.p256dh ?? '', auth: json.keys?.auth ?? '' },
-      }));
-      if (!res.ok) {
-        setErr(res.error ?? '저장하지 못했어요');
-        return;
+      const manager = (await bounded(navigator.serviceWorker.ready)).pushManager;
+      const existing = await bounded(manager.getSubscription());
+      const current = existing && browserRecord(existing);
+      const status = await bounded(devicePushStatus(current));
+      if (!status.ok || status.ownerId !== owner.current) throw new Error('계정 변경');
+
+      let device = current;
+      // Do not re-use a subscription from another account or a previous VAPID key.
+      if (current && (!status.saved || !status.currentKey)) {
+        if (status.saved) {
+          const removed = await bounded(removePushSubscription(current, status.ownerId));
+          if (!removed.ok) throw new Error('기존 기기 해제 실패');
+        }
+        await unsubscribeDevice(manager, current);
+        device = null;
       }
+      if (!device) {
+        device = browserRecord(await bounded(manager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
+        })));
+        if (current && sameDevice(device, current)) throw new Error('이전 구독 재사용');
+        const saved = await bounded(savePushSubscription(device, status.ownerId));
+        if (!saved.ok) {
+          setState('unknown');
+          setErr(saved.error ?? '저장하지 못했어요.');
+          return;
+        }
+      }
+      const browser = await bounded(manager.getSubscription());
+      if (!browser || !sameDevice(device, browserRecord(browser)) || Notification.permission !== 'granted') {
+        throw new Error('기기 구독 변경');
+      }
+      active.current = device;
       setState('on');
-    } catch (e) {
-      setErr('알림을 켜지 못했어요. 브라우저 설정과 연결을 확인한 뒤 다시 시도해주세요.');
+    } catch {
+      setState('unknown');
+      setErr('알림 설정을 완료하지 못했어요. 저장 상태를 다시 확인해주세요.');
     } finally {
       setBusy(false);
     }
@@ -118,17 +168,16 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
     setBusy(true);
     setErr('');
     try {
-      const reg = await bounded(navigator.serviceWorker.ready);
-      const sub = await bounded(reg.pushManager.getSubscription());
-      if (sub) {
-        const removed = await bounded(removePushSubscription(sub.endpoint));
-        if (!removed.ok) throw new Error(removed.error);
-        setState('off');
-        const unsubscribed = await bounded(sub.unsubscribe());
-        if (!unsubscribed) throw new Error('해제 실패');
-      }
+      const device = active.current;
+      if (!device) throw new Error('구독 상태 미확인');
+      const manager = (await bounded(navigator.serviceWorker.ready)).pushManager;
+      const removed = await bounded(removePushSubscription(device, owner.current));
+      if (!removed.ok) throw new Error('저장된 구독 해제 실패');
+      await unsubscribeDevice(manager, device);
+      active.current = null;
       setState('off');
     } catch {
+      setState('cleanup');
       setErr('알림 해제를 완료하지 못했어요. 다시 시도해주세요.');
     } finally {
       setBusy(false);
@@ -177,13 +226,13 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
       <span className={label}>
         <b className="text-[var(--color-fg)]">아침 알림</b>
         <span className="block text-[12px] text-[var(--color-fg-3)]">
-          {state === 'on' ? '이 기기의 알림 설정이 저장됐어요' : '초안 준비 알림을 이 기기로 받아보세요. 알림 없이도 대시보드에서 확인할 수 있어요.'}
+          {state === 'on' ? '이 기기의 알림 설정이 저장됐어요' : state === 'unknown' || state === 'cleanup' ? '' : '초안 준비 알림을 이 기기로 받아보세요. 알림 없이도 대시보드에서 확인할 수 있어요.'}
         </span>
         {err && <span role="alert" className="block text-[12px] text-[var(--color-bad)]">{err}</span>}
       </span>
       <button
         type="button"
-        onClick={state === 'on' ? disable : enable}
+        onClick={state === 'unknown' ? () => setReload((n) => n + 1) : state === 'on' || state === 'cleanup' ? disable : enable}
         disabled={busy}
         className={
           state === 'on'
@@ -191,7 +240,8 @@ export function PushToggle({ publicKey, emphasize = false }: { publicKey?: strin
             : 'btn-primary shrink-0 rounded-full px-4 py-1.5 text-[12.5px] font-medium disabled:opacity-40'
         }
       >
-        {busy ? (permissionPending ? '허용 대기…' : '저장 중…') : state === 'on' ? '알림 끄기' : '알림 켜기'}
+        {busy ? (permissionPending ? '허용 대기…' : '저장 중…')
+          : state === 'unknown' ? '상태 다시 확인' : state === 'cleanup' ? '해제 다시 시도' : state === 'on' ? '알림 끄기' : '알림 켜기'}
       </button>
     </div>
   );

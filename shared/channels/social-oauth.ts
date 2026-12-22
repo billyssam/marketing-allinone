@@ -1,4 +1,9 @@
-import { FACEBOOK_GRAPH_BASE, THREADS_GRAPH_BASE, type OAuthConfig } from './oauth-config';
+import { FACEBOOK_GRAPH_BASE, THREADS_GRAPH_BASE, OAUTH_CONFIG, type OAuthConfig } from './oauth-config';
+import { verifyOAuthIdentity } from './oauth-identity';
+
+export class ReconnectRequired extends Error {
+  constructor() { super('계정을 다시 연결해주세요.'); }
+}
 
 export interface SocialToken {
   accessToken: string;
@@ -8,9 +13,12 @@ export interface SocialToken {
 }
 export interface FacebookPage { id: string; name: string; accessToken: string }
 
-export function socialConnectionUsable(connection: { status?: string; access_token?: string | null; external_id?: string | null; expires_at?: string | null }, now = Date.now()): boolean {
+export function socialConnectionUsable(connection: { channel_id?: string; status?: string; access_token?: string | null; external_id?: string | null; expires_at?: string | null }, now = Date.now()): boolean {
   const expires = connection.expires_at ? Date.parse(connection.expires_at) : NaN;
-  return connection.status === 'connected' && Boolean(connection.access_token && connection.external_id)
+  const idFormat = connection.channel_id === 'google_business' ? /^locations\/\d+$/ : /^\d+$/;
+  return connection.status === 'connected' && typeof connection.external_id === 'string' && idFormat.test(connection.external_id)
+    && typeof connection.access_token === 'string' && connection.access_token.length > 0
+    && connection.access_token.length <= 8192 && !/\s/.test(connection.access_token)
     && Number.isFinite(expires) && expires > now;
 }
 
@@ -18,11 +26,17 @@ export function socialConnectionUsable(connection: { status?: string; access_tok
 async function json(url: string, init: RequestInit, fetcher: typeof fetch): Promise<any> {
   try {
     const response = await fetcher(url, { ...init, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error();
     const body = await response.json();
+    const google = url === OAUTH_CONFIG.google_business!.tokenUrl;
+    if (google ? response.status === 400 && body?.error === 'invalid_grant'
+      : response.status === 401 || (response.status === 400 && body?.error?.code === 190)) throw new ReconnectRequired();
+    if (!response.ok) throw new Error();
     if (!body || typeof body !== 'object' || body.error) throw new Error();
     return body;
-  } catch { throw new Error('채널 제공자 응답을 확인하지 못했습니다'); }
+  } catch (error) {
+    if (error instanceof ReconnectRequired) throw error;
+    throw new Error('채널 제공자 응답을 확인하지 못했습니다');
+  }
 }
 function accessToken(value: unknown): string {
   if (typeof value !== 'string' || !value || value.length > 8192 || /\s/.test(value)) throw new Error('토큰 형식이 올바르지 않습니다');
@@ -34,7 +48,29 @@ function duration(value: unknown): number {
 }
 const bearer = (token: string) => ({ Authorization: `Bearer ${accessToken(token)}` });
 
-export async function exchangeSocialCode(channel: 'facebook' | 'threads', cfg: OAuthConfig, args: {
+/** User-triggered renewal only. Verify the saved location before replacing credentials. */
+export async function refreshGoogleBusinessToken(args: {
+  clientId: string; secret: string; refreshToken: string; externalId: string;
+}, fetcher: typeof fetch = fetch) {
+  if (!args.clientId || !args.secret || !/^locations\/\d+$/.test(args.externalId)) throw new Error('연결 정보를 확인해주세요.');
+  const cfg = OAUTH_CONFIG.google_business!;
+  const issuedAt = Date.now();
+  const result = await json(cfg.tokenUrl, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: args.clientId, client_secret: args.secret,
+      refresh_token: accessToken(args.refreshToken), grant_type: 'refresh_token' }),
+  }, fetcher);
+  if (result.scope !== undefined && (typeof result.scope !== 'string' ||
+      !cfg.scopes.every(scope => result.scope.split(/\s+/).includes(scope)))) throw new ReconnectRequired();
+  const token = { accessToken: accessToken(result.access_token), issuedAt, expiresIn: duration(result.expires_in),
+    refreshToken: result.refresh_token === undefined ? args.refreshToken : accessToken(result.refresh_token) };
+  const identity = await verifyOAuthIdentity('google_business', token.accessToken, fetcher);
+  if (identity.externalId !== args.externalId) throw new ReconnectRequired();
+  if (Date.now() >= issuedAt + token.expiresIn * 1000) throw new Error('갱신 시간이 초과됐습니다.');
+  return token;
+}
+
+export async function exchangeSocialCode(channel: 'facebook' | 'threads' | 'instagram', cfg: OAuthConfig, args: {
   clientId: string; secret: string; code: string; redirectUri: string;
 }, fetcher: typeof fetch = fetch): Promise<SocialToken> {
   const short = await json(cfg.tokenUrl, {
@@ -46,7 +82,7 @@ export async function exchangeSocialCode(channel: 'facebook' | 'threads', cfg: O
   const url = new URL(channel === 'threads' ? `${THREADS_GRAPH_BASE}/access_token` : cfg.tokenUrl);
   url.searchParams.set('grant_type', channel === 'threads' ? 'th_exchange_token' : 'fb_exchange_token');
   url.searchParams.set('client_secret', args.secret);
-  if (channel === 'facebook') url.searchParams.set('client_id', args.clientId);
+  if (channel !== 'threads') url.searchParams.set('client_id', args.clientId);
   url.searchParams.set(channel === 'threads' ? 'access_token' : 'fb_exchange_token', initial);
   // Provider-documented GET exchange. URL never leaves this server helper or enters errors/logs.
   const long = await json(url.toString(), { method: 'GET' }, fetcher);
@@ -88,12 +124,14 @@ export async function facebookPages(token: string, fetcher: typeof fetch = fetch
 export async function verifyFacebookPage(page: FacebookPage, fetcher: typeof fetch = fetch): Promise<void> {
   if (!/^\d+$/.test(page.id)) throw new Error('페이지 식별자가 올바르지 않습니다');
   const result = await json(`${FACEBOOK_GRAPH_BASE}/me?fields=id`, { headers: bearer(page.accessToken) }, fetcher);
-  if (result.id !== page.id) throw new Error('선택한 페이지와 토큰의 계정이 다릅니다');
+  if (typeof result.id !== 'string' || !/^\d+$/.test(result.id)) throw new Error('페이지 응답을 확인하지 못했습니다');
+  if (result.id !== page.id) throw new ReconnectRequired();
 }
 
 export async function threadsIdentity(token: string, expectedId?: string, fetcher: typeof fetch = fetch): Promise<{ externalId: string }> {
   const profile = await json(`${THREADS_GRAPH_BASE}/me?fields=id,username`, { headers: bearer(token) }, fetcher);
-  if (typeof profile.id !== 'string' || !/^\d+$/.test(profile.id) || (expectedId && profile.id !== expectedId)) throw new Error('Threads 계정이 일치하지 않습니다');
+  if (typeof profile.id !== 'string' || !/^\d+$/.test(profile.id)) throw new Error('Threads 계정 응답을 확인하지 못했습니다');
+  if (expectedId && profile.id !== expectedId) throw new ReconnectRequired();
   return { externalId: profile.id };
 }
 

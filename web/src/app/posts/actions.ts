@@ -4,38 +4,34 @@ import { revalidatePath } from 'next/cache';
 import { createClient } from '@/lib/supabase/server';
 import { plainTextHtml } from '@shared/post-edit';
 import { checkPosts } from '@shared/content-engine/quality';
+import { prepareMode, undoPublication, validPostVersion, writePostVersion, POST_CONFLICT } from '@shared/publication-proof';
+
+type SaveResult = { ok: true; updatedAt: string } | { ok: false; error: string };
 
 /**
  * 발행 취소 — "완료를 눌렀지만 실제로는 안 올린" 경우를 되돌린다.
  *
- * /prepare에서 [완료]를 누르면 published가 되는데, 사장님이 붙여넣기만 하고
- * **블로그 앱에서 발행 버튼을 안 누르는 일**이 실제로 흔하다. 그러면 우리 기록은 '발행됨'인데
- * 실제로는 안 올라갔고, 그 글은 브리핑에서 사라진다.
- * 발행됨 목록엔 external_url이 있을 때만 '보기' 링크가 붙는데 assisted 발행은 그 값이 없어
- * **아무 버튼도 없는 상태**였다 — 되돌릴 방법이 아예 없었다.
- *
- * ⚠️ 이 액션은 캡버빌리티(/prepare)와 달리 **로그인+소유 확인**을 거친다.
- *    RLS가 owner 기준으로 막으므로 서비스롤이 아닌 사용자 클라이언트로 갱신한다.
+ * 사용자가 확인한 발행 기록만 되돌린다. 외부 서비스의 글을 삭제하지 않는다.
  */
-export async function unpublishPost(postId: string): Promise<{ ok: boolean; error?: string }> {
+export async function unpublishPost(postId: string, updatedAt: string): Promise<SaveResult> {
+  if (!validPostVersion(updatedAt)) return { ok: false, error: POST_CONFLICT };
   const supabase = await createClient();
   const {
     data: { user },
   } = await supabase.auth.getUser();
   if (!user) return { ok: false, error: '로그인이 필요합니다' };
 
-  const { data, error } = await supabase
-    .from('posts')
-    .update({ status: 'draft', published_at: null })
-    .eq('id', postId)
-    .eq('status', 'published') // 발행됨만 되돌린다(보관됨을 되살리지 않음)
-    .select('id')
-    .maybeSingle();
-
-  if (error) return { ok: false, error: '초안 상태를 저장하지 못했어요. 다시 시도해주세요.' };
+  const { data: current, error } = await supabase.from('posts')
+    .select('status,metadata,updated_at').eq('id', postId).maybeSingle();
+  if (error) return { ok: false, error: '글 상태를 읽지 못했어요. 다시 시도해주세요.' };
+  if (!current) return { ok: false, error: '글을 찾을 수 없어요.' };
+  if (current.status !== 'published') return { ok: false, error: POST_CONFLICT };
+  const result = await writePostVersion(supabase, postId, current, updatedAt, undoPublication(current.metadata));
+  if (!result.ok) return result;
   revalidatePath('/posts');
   revalidatePath('/dashboard');
-  return { ok: Boolean(data) };
+  revalidatePath('/prepare');
+  return result;
 }
 
 /**
@@ -56,7 +52,14 @@ export async function unpublishPost(postId: string): Promise<{ ok: boolean; erro
 export async function updatePostDraft(
   postId: string,
   patch: { title?: string | null; bodyPlain?: string },
-): Promise<{ ok: boolean; error?: string }> {
+  updatedAt: string,
+): Promise<SaveResult> {
+  if (!validPostVersion(updatedAt)) return { ok: false, error: POST_CONFLICT };
+  if (!patch || (patch.title === undefined && patch.bodyPlain === undefined)
+    || (patch.title != null && typeof patch.title !== 'string')
+    || (patch.bodyPlain !== undefined && typeof patch.bodyPlain !== 'string')) {
+    return { ok: false, error: '수정 내용을 확인해주세요.' };
+  }
   const supabase = await createClient();
   const {
     data: { user },
@@ -72,8 +75,10 @@ export async function updatePostDraft(
 
   const { data: current, error: readError } = await supabase.from('posts')
     .select('status,title,body_plain,channel,metadata,updated_at,stores(name)').eq('id', postId).maybeSingle();
-  if (readError || !current) return { ok: false, error: '초안 상태를 확인하지 못했어요.' };
-  if (!['draft', 'ready'].includes(current.status) && !(current.status === 'failed' && current.metadata?.reviewRequired)) {
+  if (readError) return { ok: false, error: '초안 상태를 확인하지 못했어요.' };
+  if (!current) return { ok: false, error: '초안을 찾을 수 없어요.' };
+  if (updatedAt !== current.updated_at) return { ok: false, error: POST_CONFLICT };
+  if (current.status === 'sent_to_owner' || prepareMode(current.status, current.metadata?.reviewRequired) === 'blocked') {
     return { ok: false, error: '이 글은 수정할 수 없어요.' };
   }
   const store = current.stores as unknown as { name?: string } | null;
@@ -83,26 +88,15 @@ export async function updatePostDraft(
     return { ok: false, error: '본문의 계절·표현·내용을 다시 확인해주세요. 확인이 필요한 표현이 남아 있어요.' };
   }
 
-  const { data, error } = await supabase
-    .from('posts')
-    .update({
-      ...(title !== undefined ? { title } : {}),
-      ...(body ? { body_plain: body, body_html: plainTextHtml(body) } : {}),
-      ...(current.status === 'failed' ? { status: 'draft' } : {}),
-      metadata: { ...current.metadata, quality, reviewRequired: false, reviewedAt: new Date().toISOString() },
-      // 사장님이 손댔다는 흔적 — 나중에 "어떤 글을 고쳐 쓰는가"를 보고 프롬프트를 고칠 근거가 된다
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', postId)
-    .eq('status', current.status)
-    .eq('updated_at', current.updated_at)
-    .select('id')
-    .maybeSingle();
-
-  if (error) return { ok: false, error: '초안을 저장하지 못했어요. 다시 시도해주세요.' };
-  if (!data) return { ok: false, error: '이미 발행했거나 보관된 글은 고칠 수 없어요' };
+  const result = await writePostVersion(supabase, postId, current, updatedAt, {
+    ...(title !== undefined ? { title } : {}),
+    ...(body ? { body_plain: body, body_html: plainTextHtml(body) } : {}),
+    ...(current.status === 'failed' ? { status: 'draft' } : {}),
+    metadata: { ...current.metadata, quality, reviewRequired: false, reviewedAt: new Date().toISOString() },
+  });
+  if (!result.ok) return result;
   revalidatePath('/posts');
   revalidatePath('/dashboard');
   revalidatePath('/prepare');
-  return { ok: true };
+  return result;
 }

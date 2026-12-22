@@ -23,13 +23,22 @@ export interface OAuthConfig {
   tokenBody: 'form' | 'json';
 }
 
-// New Facebook flow is pinned independently; the existing Instagram flow is unchanged.
-export const FACEBOOK_GRAPH_BASE = 'https://graph.facebook.com/v26.0';
+// Instagram uses Facebook Login. Pin the dialog, token, identity and publishing
+// endpoints together. Threads uses a different API and its own app.
+export const FACEBOOK_GRAPH_VERSION = 'v26.0';
+export const FACEBOOK_GRAPH_BASE = `https://graph.facebook.com/${FACEBOOK_GRAPH_VERSION}`;
+const FACEBOOK_DIALOG = `https://www.facebook.com/${FACEBOOK_GRAPH_VERSION}/dialog/oauth`;
 export const THREADS_GRAPH_BASE = 'https://graph.threads.com/v1.0';
+
+// Meta IG User /media requires pages_read_engagement. /me/accounts also
+// requires pages_show_list. Do not request broader Business Manager/ad access.
+export const INSTAGRAM_SCOPES = [
+  'instagram_basic', 'instagram_content_publish', 'pages_show_list', 'pages_read_engagement',
+] as const;
 
 export const OAUTH_CONFIG: Partial<Record<ChannelId, OAuthConfig>> = {
   facebook: {
-    authUrl: 'https://www.facebook.com/v26.0/dialog/oauth',
+    authUrl: FACEBOOK_DIALOG,
     tokenUrl: `${FACEBOOK_GRAPH_BASE}/oauth/access_token`,
     clientIdEnv: 'FACEBOOK_APP_ID',
     clientSecretEnv: 'FACEBOOK_APP_SECRET',
@@ -45,17 +54,11 @@ export const OAUTH_CONFIG: Partial<Record<ChannelId, OAuthConfig>> = {
     tokenBody: 'form',
   },
   instagram: {
-    authUrl: 'https://www.facebook.com/v21.0/dialog/oauth',
-    tokenUrl: 'https://graph.facebook.com/v21.0/oauth/access_token',
+    authUrl: FACEBOOK_DIALOG,
+    tokenUrl: `${FACEBOOK_GRAPH_BASE}/oauth/access_token`,
     clientIdEnv: 'META_APP_ID',
     clientSecretEnv: 'META_APP_SECRET',
-    // 인스타 발행에 필요한 최소 권한. 심사 대상은 뒤 두 개다.
-    scopes: [
-      'instagram_basic',
-      'instagram_content_publish',
-      'pages_show_list',
-      'business_management',
-    ],
+    scopes: [...INSTAGRAM_SCOPES],
     tokenBody: 'form',
   },
   google_business: {
@@ -70,7 +73,8 @@ export const OAUTH_CONFIG: Partial<Record<ChannelId, OAuthConfig>> = {
 
 /** 이 채널이 OAuth 로 붙는가 */
 export function oauthConfigOf(channel: string): OAuthConfig | undefined {
-  return OAUTH_CONFIG[channel as ChannelId];
+  return Object.prototype.hasOwnProperty.call(OAUTH_CONFIG, channel)
+    ? OAUTH_CONFIG[channel as ChannelId] : undefined;
 }
 
 /** 콜백 주소 — 등록해 둔 것과 **글자 하나까지 같아야** 한다(다르면 조용히 거부된다) */

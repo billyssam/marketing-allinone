@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH } from 'node:crypto';
-import { parsePushSubscription, selectPushSubscriptions, validVapidKeyPair } from '../../shared/push-subscription';
+import { samePushSubscription, matchesPushPublicKey, verifiedPushList, parsePushSubscription, selectPushSubscriptions, validVapidKeyPair } from '../../shared/push-subscription';
 
 const pair = createECDH('prime256v1'); pair.generateKeys();
 const keys = { p256dh: pair.getPublicKey().toString('base64url'), auth: Buffer.alloc(16, 2).toString('base64url') };
@@ -49,4 +49,32 @@ test('형식은 정상이지만 서로 다른 VAPID 키 쌍과 잘못된 개인�
   assert.equal(validVapidKeyPair(pub, other.getPrivateKey().toString('base64url')), false);
   assert.equal(validVapidKeyPair(pub, Buffer.alloc(32).toString('base64url')), false);
   assert.equal(validVapidKeyPair(undefined, priv), false);
+});
+
+test('같은 주소만으로 같은 기기가 되지 않고 VAPID 키 교체도 감지한다', () => {
+  const sub = { endpoint: 'https://fcm.googleapis.com/fcm/send/example', keys };
+  const next = createECDH('prime256v1').generateKeys().toString('base64url');
+  assert.equal(samePushSubscription(sub, { ...sub }), true);
+  assert.equal(samePushSubscription(sub, { ...sub, keys: { ...keys, p256dh: next } }), false);
+  assert.equal(samePushSubscription(sub, { ...sub, keys: { ...keys, auth: Buffer.alloc(16, 9).toString('base64url') } }), false);
+  assert.equal(samePushSubscription(sub, { ...sub, endpoint: sub.endpoint + 'x' }), false);
+  assert.equal(matchesPushPublicKey(keys.p256dh, keys.p256dh + '='), true);
+  assert.equal(matchesPushPublicKey(keys.p256dh, next), false);
+  assert.equal(matchesPushPublicKey('', undefined), false);
+});
+
+test('저장 후 같은 계정의 전체 구독 목록을 재확인해야 한다', () => {
+  const one = { endpoint: 'https://fcm.googleapis.com/fcm/send/first', keys };
+  const two = { ...one, endpoint: 'https://fcm.googleapis.com/fcm/send/second' };
+  const user = (push_subs: unknown) => ({ id: 'owner', user_metadata: { push_subs } });
+  assert.equal(verifiedPushList(user([two, one]), 'owner', [one, two]), true);
+  assert.equal(verifiedPushList(user([one]), 'other', [one]), false);
+  assert.equal(verifiedPushList(user([one]), 'owner', [one, two]), false);
+  assert.equal(verifiedPushList(user([one, one]), 'owner', [one, two]), false);
+  assert.equal(verifiedPushList(user([one, two]), 'owner', [one, one]), false);
+  assert.equal(verifiedPushList(user([one]), 'owner', []), false);
+  assert.equal(verifiedPushList(user([]), 'owner', []), true);
+  assert.equal(verifiedPushList(user(undefined), 'owner', []), false);
+  const changed = { ...one, keys: { ...keys, auth: Buffer.alloc(16, 8).toString('base64url') } };
+  assert.equal(verifiedPushList(user([changed]), 'owner', [one]), false);
 });

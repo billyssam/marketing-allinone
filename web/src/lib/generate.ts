@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { reserveGeneration } from '@shared/generation-reservation';
 import { createServiceClient } from '@/lib/supabase/server';
-import { persistDrafts, type PersistedPost } from '@/lib/posts';
+import { persistDrafts, recentPostTitles, type PersistedPost } from '@/lib/posts';
+import { validDraftChannels } from '@shared/draft-receipt';
 import { generateChannelDrafts } from '@shared/content-engine/orchestrator';
 import { placeFromBrandTone } from '@shared/content-engine/place-facts';
 import { dailyDirective, repeatedTitleWords, titleDirective, recentFirstWords } from '@shared/content-engine/angles';
@@ -39,16 +40,9 @@ export async function generateForStore(
   opts: GenerateOpts = {},
 ): Promise<{ title: string; posts: PersistedPost[] }> {
   // 최근 제목 회피(크론과 동일) — 수동 생성도 제목이 이력과 반복되지 않게
-  const { data: recent } = await supabase
-    .from('posts')
-    .select('title')
-    .eq('store_id', store.id)
-    .eq('channel', 'blog')
-    .not('title', 'is', null)
-    .order('created_at', { ascending: false })
-    // 5건 창을 벗어난 장기 반복을 못 잡아 12로(크론과 동일 기준)
-    .limit(12);
-  const recentTitles = (recent ?? []).map((r) => r.title).filter(Boolean) as string[];
+  const channels: ChannelId[] = opts.channels ?? ['naver_blog'];
+  if (!validDraftChannels(channels)) throw new Error('생성할 채널을 확인해주세요.');
+  const recentTitles = await recentPostTitles(supabase, store.id);
   const banned = repeatedTitleWords(recentTitles, [store.name, store.address ?? '']);
   const avoidHint = recentTitles.length
     ? ` 최근 제목들: ${recentTitles.map((t) => `"${t}"`).join(', ')}. 이들과 시작 구조를 반복하지 말 것.`
@@ -90,12 +84,11 @@ export async function generateForStore(
       recentFirstWords(recentTitles),
     ),
   };
-  const channels: ChannelId[] = opts.channels?.length ? opts.channels : ['naver_blog'];
 
   const reservation = await reserveGeneration(createServiceClient(), store.id);
   try {
-    const bundle = await generateChannelDrafts(input, channels);
-    const posts = await persistDrafts(supabase, store.id, bundle, store.name);
+    const bundle = await generateChannelDrafts(input, [...channels]);
+    const posts = await persistDrafts(supabase, store.id, bundle, store.name, channels);
     return { title: bundle.master.title, posts };
   } finally { await reservation.release(); }
 }

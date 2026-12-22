@@ -16,6 +16,7 @@
  *
  * 사용법: npx tsx src/test-regulars-report.ts --url=https://marketing-allinone.vercel.app
  */
+import { runScreen, screenLogin, screenOrigin, type ScreenOwner } from './screen-fixture.js';
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
@@ -25,12 +26,8 @@ import { tierByDays, isReactivationTarget, daysSince } from '../../shared/conten
 loadEnv({ path: resolve(process.cwd(), '../web/.env.local'), quiet: true });
 loadEnv({ quiet: true });
 
-const BASE = process.argv.find((a) => a.startsWith('--url='))?.split('=')[1] ?? 'http://localhost:3500';
-const CLEANUP_ONLY = process.argv.includes('--cleanup-only');
-const KEEP = process.argv.includes('--keep');
+const BASE = screenOrigin(process.argv.find(a => a.startsWith('--url='))?.slice(6) ?? 'http://localhost:3500');
 
-const OWNER = { email: 'regulars-test@example.com', store: '단골검증 매장' };
-const PASSWORD = 'RegularsTest!2026';
 const DAY = 86_400_000;
 
 const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
@@ -60,36 +57,11 @@ function metric(screen: string, label: string): number {
   return m ? Number(m[1].replace(/,/g, '')) : -1;
 }
 
-async function cleanup() {
-  const { data: stores } = await sb.from('stores').select('id').eq('name', OWNER.store);
-  for (const s of stores ?? []) {
-    await sb.from('regulars').delete().eq('store_id', s.id);
-    await sb.from('reviews').delete().eq('store_id', s.id);
-    await sb.from('posts').delete().eq('store_id', s.id);
-    await sb.from('channel_connections').delete().eq('store_id', s.id);
-    await sb.from('stores').delete().eq('id', s.id);
-  }
-  const { data: users } = await sb.auth.admin.listUsers({ page: 1, perPage: 200 });
-  for (const u of users?.users ?? []) if (u.email === OWNER.email) await sb.auth.admin.deleteUser(u.id);
-}
-
 /** 경계를 정확히 찌르는 경과일 — 한 칸 밀림을 여기서 잡는다 */
 const BOUNDARY_DAYS: (number | null)[] = [0, 29, 30, 31, 59, 60, 61, 120, null];
 
-async function main() {
-  if (CLEANUP_ONLY) { await cleanup(); console.log('정리 완료'); return; }
-  await cleanup();
-
-  const { data: created, error } = await sb.auth.admin.createUser({
-    email: OWNER.email, password: PASSWORD, email_confirm: true,
-  });
-  if (error || !created?.user) throw new Error(`계정 생성 실패: ${error?.message}`);
-  const { data: store, error: sErr } = await sb.from('stores').insert({
-    owner_id: created.user.id, name: OWNER.store, industry_id: 'cafe',
-    onboarded_at: new Date().toISOString(),
-  }).select('id').single();
-  if (sErr || !store) throw new Error(`매장 생성 실패: ${sErr?.message}`);
-
+async function main(owner: ScreenOwner) {
+  const store = { id: owner.storeId };
   // ── 단골 주입: 경계값 + 대량 ──────────────────────────────────────
   const regulars = [
     ...BOUNDARY_DAYS.map((d, i) => ({
@@ -98,7 +70,7 @@ async function main() {
       phone: `0100000${String(i).padStart(4, '0')}`,
       last_visit_at: d == null ? null : new Date(Date.now() - d * DAY).toISOString().slice(0, 10),
       visit_count: 3,
-      opted_in: true,
+      opted_in: false,
     })),
     // 대량 — 목록 상한(500) 경계를 넘긴다
     ...Array.from({ length: 520 }, (_, i) => ({
@@ -107,7 +79,7 @@ async function main() {
       phone: `0101${String(i).padStart(7, '0')}`,
       last_visit_at: new Date(Date.now() - ((i % 90) + 1) * DAY).toISOString().slice(0, 10),
       visit_count: (i % 9) + 1,
-      opted_in: true,
+      opted_in: false,
     })),
   ];
   for (let i = 0; i < regulars.length; i += 100) {
@@ -151,17 +123,7 @@ async function main() {
   const page = await ctx.newPage();
 
   try {
-    const { data: link } = await sb.auth.admin.generateLink({
-      type: 'recovery', email: OWNER.email,
-      options: { redirectTo: `${BASE}/auth/callback?next=/regulars` },
-    });
-    await page.goto(link!.properties!.action_link, { waitUntil: 'domcontentloaded' });
-    // 콜백이 스스로 /regulars 로 넘긴다 — 그 사이에 또 goto 하면 두 이동이 부딪혀 터진다
-    await page.waitForURL(/\/regulars/, { timeout: 30_000 }).catch(() => {});
-    await page.waitForTimeout(2000);
-    if (!page.url().includes('/regulars')) {
-      await page.goto(`${BASE}/regulars`, { waitUntil: 'domcontentloaded' });
-    }
+    await screenLogin(page, BASE, '/regulars', owner);
     const screen = await text(page);
     if (/로그인하세요/.test(screen)) throw new Error('로그인 실패 — 이후 판정이 무의미해진다');
 
@@ -211,18 +173,20 @@ async function main() {
     ).size;
     check('리포트가 3개월치 중 이번 주만 센다',
       new RegExp(`올린 날\\s*${weekDays}\\b`).test(rep) || rep.includes(`${weekDays}/7`),
-      `DB 기준 이번 주 올린 날 ${weekDays}일 · 화면: ${/올린 날[^·]{0,12}/.exec(rep)?.[0] ?? '표시 없음'}`);
+      `DB 기준 이번 주 올린 날 ${weekDays}일`);
     check('리포트가 빈 화면이 아니다', rep.length > 200 && !/오류|error/i.test(rep),
       `${rep.length}자`);
 
   } finally {
     await browser.close();
-    if (!KEEP) await cleanup();
   }
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${'━'.repeat(56)}\n검증 ${results.length}건 · 통과 ${results.length - failed.length} · 실패 ${failed.length}`);
-  if (failed.length) process.exit(1);
+  if (failed.length) process.exitCode = 1;
 }
 
-main().catch((e) => { console.error('검증 실패:', e instanceof Error ? e.message : e); process.exit(1); });
+runScreen(sb, 'regulars', main).catch(() => {
+  console.error('검증 실패 — QA 준비, 로그인, 화면 또는 정리 결과를 확인하세요.');
+  process.exitCode = 1;
+});

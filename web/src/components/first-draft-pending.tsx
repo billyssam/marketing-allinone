@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { submitManualDraft } from '@/lib/manual-generation';
 
 /**
  * 온보딩 직후 웰컴 드래프트(백그라운드 생성) 대기 표시. 실측 31·46·52초(Gemini 부하에 따라 흔들림) — 안내는 **가장 느린 쪽**에 맞춘다.
@@ -17,12 +19,14 @@ import { useRouter } from 'next/navigation';
 // 뜨지 않도록 여유를 둔다. 진짜 실패는 이 시간 뒤에 자가복구 버튼으로 회수.
 const STALL_AFTER = 16; // ≈ 80초
 
-export function FirstDraftPending({ failed = false }: { failed?: boolean }) {
+export function FirstDraftPending({ storeId, failed = false }: { storeId: string; failed?: boolean }) {
   const router = useRouter();
   const count = useRef(0);
   const [stalled, setStalled] = useState(failed);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState('');
+  const busy = useRef(false);
 
   useEffect(() => {
     if (failed) { setStalled(true); return; }
@@ -39,36 +43,22 @@ export function FirstDraftPending({ failed = false }: { failed?: boolean }) {
   }, [router, failed]);
 
   async function generateNow() {
+    if (busy.current || saved) return;
+    busy.current = true;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/generate', {
-        method: 'POST',
-        signal: AbortSignal.timeout(70000),
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ targetLength: 'medium', channels: ['naver_blog'] }),
-      });
-      if (!res.ok) {
-        // 서버가 보낸 한국어 안내(일일 상한 등)를 우선 표시 — 고정 문구로 덮지 않는다
-        let serverMsg: string | null = null;
-        try {
-          const data = await res.json();
-          if (data?.error) serverMsg = data.error;
-        } catch {
-          /* 비-JSON 에러 바디 */
-        }
-        if (res.status === 429) throw new Error(serverMsg ?? '지금 초안 생성 요청이 많아요. 잠시 후 다시 시도해주세요.');
-        if (res.status === 503) throw new Error(serverMsg ?? '초안 생성 연결을 확인하고 있어요. 잠시 후 다시 시도해주세요.');
-        throw new Error(serverMsg ?? '생성에 실패했어요. 잠시 후 다시 시도해주세요.');
-      }
+      const result = await submitManualDraft({ storeId, targetLength: 'medium', channels: ['naver_blog'] });
+      if (result.saved === undefined) { setError(result.error); return; }
+      setSaved(result.saved);
       router.refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busy.current = false;
       setLoading(false);
     }
   }
 
+  if (saved) return <p role="status">{saved} <Link href="/posts" className="underline">글 목록 보기</Link></p>;
   if (stalled) {
     return (
       <div className="panel rounded-[var(--radius-lg)] p-8 text-center">
@@ -93,7 +83,9 @@ export function FirstDraftPending({ failed = false }: { failed?: boolean }) {
             새로고침
           </button>
         </div>
-        {error && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-[var(--color-bad)]">{error}</p>}
+        {error && <p role="alert" className="mt-3 text-[12px] leading-relaxed text-[var(--color-bad)]">
+          {error} <Link href="/posts" className="underline">글 목록 보기</Link>
+        </p>}
       </div>
     );
   }

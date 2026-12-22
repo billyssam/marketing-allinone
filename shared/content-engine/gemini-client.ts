@@ -210,8 +210,7 @@ export function createGeminiClient(config: GeminiClientConfig = {}): GeminiClien
       const address = input.place?.address || input.store.address;
       const tags = dropFabricatedRegionTags(result.data.tags, address);
       if (tags.length !== result.data.tags.length) {
-        const dropped = result.data.tags.filter((t) => !tags.includes(t));
-        console.warn(`[gemini] 주소에 없는 지역 태그 제거: ${dropped.join(', ')} (주소: ${address || '없음'})`);
+        console.warn(`[gemini] 주소에 없는 지역 태그 ${result.data.tags.length - tags.length}개 제거`);
       }
       wasSalvaged = salvaged;
       return { ...result.data, tags };

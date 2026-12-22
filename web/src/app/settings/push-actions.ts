@@ -1,61 +1,68 @@
 'use server';
 
 import { createClient } from '@/lib/supabase/server';
-import { MAX_PUSH_DEVICES, parsePushSubscription, selectPushSubscriptions } from '@shared/push-subscription';
+import {
+  MAX_PUSH_DEVICES, matchesPushPublicKey, parsePushSubscription, samePushSubscription,
+  selectPushSubscriptions, verifiedPushList, type PushSubscriptionRecord,
+} from '@shared/push-subscription';
 
-/**
- * 웹 푸시 구독 저장 — "매일 아침 폰으로 알려주기".
- *
- * 왜 여기(user_metadata)에 두나: 구독은 **기기**에 속하고 매장이 아니다(사장님이 폰·태블릿을 같이 쓸 수 있다).
- * 그리고 새 테이블을 만들면 Supabase 대시보드에서 SQL을 돌려야 하는데,
- * 그건 사장님(계정 주인) 손이 필요한 외부 게이트다 — 지금 그걸 또 만들면 안 된다.
- * user_metadata는 로그인한 본인이 갱신할 수 있어 마이그레이션 없이 바로 쓴다.
- *
- * endpoint를 키로 중복을 제거한다 — 같은 기기에서 여러 번 켜도 알림이 여러 번 오지 않게.
- */
-export interface PushSub {
-  endpoint: string;
-  keys: { p256dh: string; auth: string };
-}
+export type PushSub = PushSubscriptionRecord & { applicationKey: string };
 
-export async function savedPushEndpoints(): Promise<{ ok: boolean; endpoints: string[] }> {
+type Status = { ok: false } | { ok: true; ownerId: string; saved: boolean; currentKey: boolean };
+type Result = { ok: boolean; error?: string };
+const changed = { ok: false, error: '계정 또는 알림 설정이 바뀌었어요. 새로고침 후 다시 확인해주세요.' };
+
+/** Compare on the server. Never return other devices' endpoints, keys or auth secrets. */
+export async function devicePushStatus(sub: PushSub | null): Promise<Status> {
+  const valid = parsePushSubscription(sub);
+  if (sub && !valid) return { ok: false };
   const supabase = await createClient();
   const { data: { user }, error } = await supabase.auth.getUser();
-  if (error || !user) return { ok: false, endpoints: [] };
+  if (error || !user) return { ok: false };
   const { subscriptions } = selectPushSubscriptions(user.user_metadata?.push_subs);
-  return { ok: true, endpoints: subscriptions.map(sub => sub.endpoint) };
+  return {
+    ok: true,
+    ownerId: user.id,
+    saved: !!valid && subscriptions.some((s) => samePushSubscription(s, valid)),
+    currentKey: matchesPushPublicKey(sub?.applicationKey, process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY),
+  };
 }
 
-export async function savePushSubscription(sub: PushSub): Promise<{ ok: boolean; error?: string }> {
+async function changeDevice(sub: PushSub, ownerId: string, remove: boolean): Promise<Result> {
   const valid = parsePushSubscription(sub);
-  if (!valid) {
-    return { ok: false, error: '구독 정보가 올바르지 않아요' };
+  if (!valid) return { ok: false, error: '구독 정보가 올바르지 않아요.' };
+  if (!remove && !matchesPushPublicKey(sub.applicationKey, process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY)) {
+    return { ok: false, error: '알림 연결 키가 바뀌었어요. 새로고침 후 다시 켜주세요.' };
   }
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: '로그인이 필요합니다' };
+  const { data: { user }, error } = await supabase.auth.getUser();
+  if (error || !user || user.id !== ownerId) return changed;
 
-  const prev = selectPushSubscriptions(user.user_metadata?.push_subs).subscriptions;
-  const next = [valid, ...prev.filter(s => s.endpoint !== valid.endpoint)].slice(0, MAX_PUSH_DEVICES);
+  const { subscriptions, rejected } = selectPushSubscriptions(user.user_metadata?.push_subs);
+  if (rejected) return changed;
+  const previous = subscriptions.find((s) => s.endpoint === valid.endpoint);
+  if (remove && previous && !samePushSubscription(previous, valid)) return changed;
+  if (remove && !previous) {
+    // A retry after a lost response must still see a complete saved device list.
+    return verifiedPushList(user, ownerId, subscriptions) ? { ok: true } : changed;
+  }
+  const others = subscriptions.filter((s) => s.endpoint !== valid.endpoint);
+  if (!remove && others.length >= MAX_PUSH_DEVICES) {
+    return { ok: false, error: `최대 ${MAX_PUSH_DEVICES}대까지 등록할 수 있어요. 다른 기기의 알림을 먼저 꺼주세요.` };
+  }
+  const next = remove ? others : [valid, ...others];
+  const update = await supabase.auth.updateUser({ data: { push_subs: next } });
+  if (update.error || update.data.user?.id !== ownerId) return changed;
 
-  const { error } = await supabase.auth.updateUser({ data: { push_subs: next } });
-  if (error) return { ok: false, error: '알림 설정을 저장하지 못했어요. 다시 시도해주세요.' };
+  const read = await supabase.auth.getUser();
+  if (read.error || !verifiedPushList(read.data.user, ownerId, next)) return changed;
   return { ok: true };
 }
 
-export async function removePushSubscription(endpoint: string): Promise<{ ok: boolean; error?: string }> {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: '로그인이 필요합니다' };
+export async function savePushSubscription(sub: PushSub, ownerId: string): Promise<Result> {
+  return changeDevice(sub, ownerId, false);
+}
 
-  const prev = selectPushSubscriptions(user.user_metadata?.push_subs).subscriptions;
-  const { error } = await supabase.auth.updateUser({
-    data: { push_subs: prev.filter((s) => s.endpoint !== endpoint) },
-  });
-  if (error) return { ok: false, error: '알림 설정을 해제하지 못했어요. 다시 시도해주세요.' };
-  return { ok: true };
+export async function removePushSubscription(sub: PushSub, ownerId: string): Promise<Result> {
+  return changeDevice(sub, ownerId, true);
 }

@@ -24,20 +24,15 @@ export async function reserveOnboarding(admin: SupabaseClient, ownerId: string, 
     if (error) console.error('[onboarding] lease release failed');
   };
 }
-/** Distributed leases and attempt slots use activity_log's existing UUID primary
- * key, not a process-local mutex or read-then-count. Only server service clients
- * may write this table. Keep quota-attempt rows for at least the current KST day.
- * Failed provider/storage attempts consume a slot: they can still cost money.
- */
-export async function reserveGeneration(admin: SupabaseClient, storeId: string, now = Date.now()) {
-  const day = new Date(now + 9 * 3600000).toISOString().slice(0, 10);
+/** The same active key protects cron and manual work across processes. */
+async function acquireStoreLease(admin: SupabaseClient, storeId: string, now: number) {
   const { data: store, error: storeError } = await admin.from('stores').select('owner_id').eq('id', storeId).maybeSingle();
   if (storeError || !store) throw new GenerationReservationError('매장 생성 상태를 확인하지 못했어요.', 503);
   const leaseId = key(`active:${storeId}`);
   const requestId = randomUUID();
   const createdAt = new Date(now).toISOString();
-  // Hosted generation functions are bounded to 60s; retain abandoned leases for
-  // ten minutes. Compare event as well as key so unrelated activity is untouched.
+  // Ten minutes covers both hosted work and the bounded daily retries.
+  // Compare the event as well as the key so unrelated activity is untouched.
   const { error: cleanupError } = await admin.from('activity_log').delete().eq('id', leaseId)
     .eq('event', 'generation_lease').lt('created_at', new Date(now - 600000).toISOString());
   if (cleanupError) throw new GenerationReservationError('생성 상태를 확인하지 못했어요.', 503);
@@ -54,10 +49,26 @@ export async function reserveGeneration(admin: SupabaseClient, storeId: string, 
       .eq('event', 'generation_lease').eq('detail->>requestId', requestId);
     if (error) console.error('[generation] lease release failed');
   };
+  return { requestId, release, ownerId: store.owner_id, createdAt };
+}
+
+/** Acquire before reading today's plan. Cron never allocates a manual attempt. */
+export async function withDailyGenerationLease<T>(
+  admin: SupabaseClient, storeId: string, run: () => Promise<T>, now = Date.now(),
+): Promise<T> {
+  const lease = await acquireStoreLease(admin, storeId, now);
+  try { return await run(); }
+  finally { await lease.release(); }
+}
+
+/** Keep attempt rows through the KST day. Even failed provider calls can cost money. */
+export async function reserveGeneration(admin: SupabaseClient, storeId: string, now = Date.now()) {
+  const day = new Date(now + 9 * 3600000).toISOString().slice(0, 10);
+  const { requestId, release, ownerId, createdAt } = await acquireStoreLease(admin, storeId, now);
   try {
     for (let slot = 0; slot < MANUAL_GENERATION_LIMIT; slot++) {
       const { error } = await admin.from('activity_log').insert({
-        id: key(`attempt:${storeId}:${day}:${slot}`), owner_id: store.owner_id, store_id: storeId,
+        id: key(`attempt:${storeId}:${day}:${slot}`), owner_id: ownerId, store_id: storeId,
         event: 'generation_attempt', created_at: createdAt, detail: { requestId, day, slot },
       });
       if (!error) return { requestId, release };

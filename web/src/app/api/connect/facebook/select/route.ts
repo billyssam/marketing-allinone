@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { oauthConfigOf } from '@shared/channels/oauth-config';
+import { saveVerifiedConnection } from '@shared/channels/save-connection';
+import { appOrigin, sameOriginRequest } from '@shared/request-origin';
 import { facebookPages, verifyFacebookPage } from '@shared/channels/social-oauth';
 import { FACEBOOK_SELECTION_COOKIE, FACEBOOK_SELECTION_PATH, openFacebookSelection, facebookSelectionHtml } from '@shared/channels/facebook-selection';
 
@@ -19,7 +21,7 @@ async function context(req: NextRequest) {
   return pending ? { supabase, store, pending } : null;
 }
 function back(req: NextRequest, query: string) {
-  const response = NextResponse.redirect(new URL(`/channels?${query}`, req.url), 303);
+  const response = NextResponse.redirect(new URL(`/channels?${query}`, appOrigin(req)), 303);
   response.cookies.set(FACEBOOK_SELECTION_COOKIE, '', { path: FACEBOOK_SELECTION_PATH, maxAge: 0, httpOnly: true, sameSite: 'lax', secure: req.nextUrl.protocol === 'https:' });
   response.headers.set('Cache-Control', 'no-store');
   response.headers.set('Referrer-Policy', 'no-referrer');
@@ -32,7 +34,8 @@ export async function GET(req: NextRequest) {
     const pages = await facebookPages(ctx.pending.token.accessToken);
     return new NextResponse(facebookSelectionHtml(pages.map(({ id, name }) => ({ id, name })), ctx.pending.nonce), {
       headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-        'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
+        // A no-referrer HTML form can send Origin: null, failing our same-origin POST guard.
+        'Referrer-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" },
     });
   } catch { return back(req, 'error=connect_failed'); }
@@ -51,7 +54,7 @@ async function smallForm(req: NextRequest): Promise<URLSearchParams> {
   return new URLSearchParams(Buffer.concat(parts).toString('utf8'));
 }
 export async function POST(req: NextRequest) {
-  if (req.headers.get('origin') !== req.nextUrl.origin) return back(req, 'error=connect_failed');
+  if (!sameOriginRequest(req)) return back(req, 'error=connect_failed');
   try {
     const ctx = await context(req);
     if (!ctx) return back(req, 'error=connect_failed');
@@ -63,13 +66,13 @@ export async function POST(req: NextRequest) {
     if (!page) return back(req, 'error=connect_failed');
     await verifyFacebookPage(page);
     const token = ctx.pending.token;
-    const { error } = await ctx.supabase.from('channel_connections').upsert({
+    const saved = await saveVerifiedConnection(ctx.supabase, {
       store_id: ctx.store.id, channel_id: 'facebook', status: 'connected', external_id: page.id,
       access_token: page.accessToken, refresh_token: null,
       expires_at: new Date(token.issuedAt + token.expiresIn * 1000).toISOString(),
       metadata: { connectedAt: new Date().toISOString(), via: 'facebook', identityVerified: true,
         permissionMode: 'read', tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn },
-    }, { onConflict: 'store_id,channel_id' });
-    return back(req, error ? 'error=connect_failed' : 'connected=facebook');
+    });
+    return back(req, saved ? 'connected=facebook' : 'error=connect_failed');
   } catch { return back(req, 'error=connect_failed'); }
 }

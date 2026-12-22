@@ -3,7 +3,7 @@ import { redirect } from 'next/navigation';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/server';
 import { DashboardPerformance, type PerfData } from '@/components/dashboard-performance';
 import { AppHeader } from '@/components/app-header';
-import { CHANNELS, automationLabelFor, channelIdOfPost, type ChannelId } from '@shared/channels/registry';
+import { CHANNELS, automationLabelFor, channelIdOfPost, contentChannelsFor, type ChannelId } from '@shared/channels/registry';
 import { pickDailyFocus } from '@shared/content-engine/daily-focus';
 import { DailyFocusCard } from '@/components/daily-focus-card';
 import { InstallPrompt } from '@/components/install-prompt';
@@ -26,12 +26,6 @@ import { WeekPlan } from '@/components/week-plan';
 
 export const metadata = { title: '대시보드' };
 
-const CONN_STATUS: Record<string, { label: string; color: string }> = {
-  connected: { label: '연결됨', color: 'var(--color-good)' },
-  pending: { label: '연결 대기', color: 'var(--color-fg-3)' },
-  error: { label: '오류', color: 'var(--color-bad)' },
-};
-
 export default async function DashboardPage() {
   const user = isSupabaseConfigured ? (await (await createClient()).auth.getUser()).data.user : null;
 
@@ -51,12 +45,12 @@ export default async function DashboardPage() {
   const supabase = await createClient();
   const { data: store, error: storeErr } = await supabase.from('stores').select('*').eq('owner_id', user.id).maybeSingle();
   // 조회 에러(일시적 장애 등)를 "매장 없음"으로 오인해 온보딩으로 튕기지 않도록 구분
-  if (storeErr) throw new Error(`매장 정보를 불러오지 못했어요: ${storeErr.message}`);
+  if (storeErr) throw new Error('매장 정보를 불러오지 못했어요.');
   if (!store) redirect('/onboarding');
 
   // 매장 하위 데이터는 서로 독립 → 병렬 조회(순차 → 1왕복)
   const [connsRes, recentPostsRes, todoPostsRes, pendingReviewsRes, urgentNegRes, reviewTotalRes, reviewPosRes, reviewNeuRes, reviewNegRes, reviewPendingRes, postsCountRes, regularsRes, feedPostsRes, feedReviewsRes] = await Promise.all([
-    supabase.from('channel_connections').select('channel_id, status').eq('store_id', store.id),
+    supabase.from('channel_connections').select('channel_id').eq('store_id', store.id),
     // 최근 초안 — 보관(버린) 글은 뺀다. 안 빼면 사장님이 이미 버린 글 카드를 눌러 붙여넣는다
     supabase.from('posts').select('id, channel, title, body_plain, status, created_at').eq('store_id', store.id).not('status', 'in', NOT_LIVE_FILTER).order('created_at', { ascending: false }).limit(8),
     // 오늘의 브리핑 = 발행 대기 초안(draft·ready) 중 최근 2일 것만.
@@ -86,9 +80,7 @@ export default async function DashboardPage() {
     supabase.from('reviews').select('crawled_at, reply_sent_at, sentiment').eq('store_id', store.id).order('crawled_at', { ascending: false }).limit(60),
   ]);
 
-  const conns = (connsRes.data ?? []) as { channel_id: string; status: string | null }[];
-  const connected = conns.map((c) => c.channel_id as ChannelId);
-  const connStatus = new Map(conns.map((c) => [c.channel_id, c.status ?? 'pending']));
+  const connected = connsRes.error || !connsRes.data ? [] : contentChannelsFor(connsRes.data.map(c => c.channel_id));
   const drafts = recentPostsRes.data ?? [];
   const draftsLoadFailed = Boolean(recentPostsRes.error); // 에러를 "초안 없음"으로 오인하지 않도록 구분
   const todoPosts = todoPostsRes.data;
@@ -256,7 +248,8 @@ export default async function DashboardPage() {
             <Link href="/channels" className="rounded-full border border-[var(--color-hair-strong)] px-4 py-2 text-[13px] text-[var(--color-fg-2)] hover:text-[var(--color-fg)]">
               + 채널 추가
             </Link>
-            <GenerateButton angles={anglesForOffering(business.offering)} offeringWord={offeringNoun(business.offering)} />
+            <GenerateButton storeId={store.id} configuredChannels={connected}
+              angles={anglesForOffering(business.offering)} offeringWord={offeringNoun(business.offering)} />
           </div>
         </div>
 
@@ -292,7 +285,7 @@ export default async function DashboardPage() {
               <Link href="/dashboard" className="mt-3 inline-block text-[var(--color-amber)]">다시 불러오기 →</Link>
             </div>
           ) : briefingItems.length === 0 && perfData.totalPosts === 0 ? (
-            <FirstDraftPending failed={welcomeFailed} />
+            <FirstDraftPending storeId={store.id} failed={welcomeFailed} />
           ) : focus.primary ? (
             <>
               {/* 글은 우선순위 카드로 — 같은 글이 아래 브리핑에도 뜨면 중복이라 리뷰만 넘긴다 */}
@@ -353,10 +346,10 @@ export default async function DashboardPage() {
 
         {/* 연결된 채널 상태 */}
         <section className="mt-8">
-          <div className="mb-3 flex items-center gap-2 text-[13px] font-medium">선택한 초안 채널 <span className="mono text-[var(--color-fg-3)]">{connected.length}</span></div>
+          <div className="mb-3 flex items-center gap-2 text-[13px] font-medium">선택한 초안 채널 <span className="mono text-[var(--color-fg-3)]">{connected.length || '—'}</span><Link href="/channels" className="ml-auto underline">계정 연결 및 설정</Link></div>
           {connected.length === 0 ? (
             <div className="panel rounded-[var(--radius-lg)] p-8 text-center">
-              <p className="text-[14px] text-[var(--color-fg-2)]">초안을 준비할 채널을 골라주세요.</p>
+              <p role="alert" className="text-[14px] text-[var(--color-fg-2)]">채널 설정을 불러오지 못했어요. 잠시 뒤 다시 확인해주세요.</p>
               <Link href="/channels" className="btn-primary mt-4 inline-block rounded-full px-5 py-2.5 text-[13px] font-medium">채널 연결하러 가기</Link>
             </div>
           ) : (
@@ -364,9 +357,6 @@ export default async function DashboardPage() {
               {connected.map((id) => {
                 const ch = CHANNELS.find((c) => c.id === id);
                 if (!ch) return null;
-                const st = connStatus.get(id) === 'connected' ? CONN_STATUS.connected
-                  : connStatus.get(id) === 'error' ? CONN_STATUS.error
-                  : { label: '초안 선택됨', color: 'var(--color-fg-3)' };
                 return (
                   <div key={id} className="panel rounded-[var(--radius)] p-3.5">
                     <div className="flex items-center gap-2">
@@ -375,8 +365,6 @@ export default async function DashboardPage() {
                     </div>
                     <div className="mono mt-2 flex items-center gap-1.5 text-[10px]">
                       <span className="text-[var(--color-fg-3)]">초안 · 직접 게시</span>
-                      <span className="text-[var(--color-fg-4)]">·</span>
-                      <span style={{ color: st.color }}>{st.label}</span>
                     </div>
                   </div>
                 );

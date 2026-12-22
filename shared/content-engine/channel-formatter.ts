@@ -1,6 +1,7 @@
 import type { DraftContent } from '../channels/adapter';
 import type { ChannelId } from '../channels/registry';
 import type { DraftOutput } from './types';
+import { clampCaption, PLATFORM_MAX } from './caption';
 
 /**
  * 마스터 콘텐츠(블로그 기준 DraftOutput) → 채널별 DraftContent 변환.
@@ -50,8 +51,7 @@ export function formatForChannel(
     case 'instagram': {
       const caption = buildCaption(draft, plain, 600);
       return {
-        bodyPlain: `${caption}\n\n${hashtags(draft.tags, 20)}`,
-        tags: draft.tags.slice(0, 20),
+        ...instagramCaption(caption, draft.tags),
         images: ordered.length ? ordered : [],
         meta: { format: 'ig_caption' },
       };
@@ -128,8 +128,18 @@ function buildCaption(draft: DraftOutput, plain: string, max: number): string {
   return condense(combined, max);
 }
 
-function hashtags(tags: string[], limit: number): string {
-  return tags.slice(0, limit).map((t) => `#${t.replace(/\s+/g, '')}`).join(' ');
+export function instagramCaption(text: string, rawTags: string[]) {
+  const seen = new Set((text.match(/#[\p{L}\p{M}\p{N}_]+/gu) ?? []).map(tag => tag.slice(1).toLowerCase()));
+  const tags: string[] = [];
+  for (const raw of rawTags) {
+    if (seen.size >= 20) break;
+    const tag = raw.replace(/^#+/, '').replace(/\s+/g, '');
+    if (!/^[\p{L}\p{M}\p{N}_]{1,60}$/u.test(tag) || seen.has(tag.toLowerCase())) continue;
+    seen.add(tag.toLowerCase());
+    tags.push(tag);
+  }
+  const suffix = tags.length ? '\n\n#' + tags.join(' #') : '';
+  return { bodyPlain: clampCaption(text.trim(), PLATFORM_MAX.instagram! - suffix.length) + suffix, tags };
 }
 
 function orderImages(images: MasterImage[], order?: number[]): MasterImage[] {

@@ -1,10 +1,11 @@
 'use client';
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { withJosa } from '@shared/korean';
 import { plainTextHtml } from '@shared/post-edit';
+import { prepareMode, validPostVersion, POST_CONFLICT } from '@shared/publication-proof';
 import { DAANGN_PUBLICATION, daangnPublicationText } from '@shared/channels/daangn-publication';
 import { updatePostDraft } from '@/app/posts/actions';
 import { detectExtension, sendDraftToExtension, isOneClickChannel, ONE_CLICK_LABEL, type OneClickChannel } from '@/lib/extension';
@@ -14,7 +15,8 @@ type Step = 'title' | 'body' | 'tags' | 'done';
 interface Draft {
   reviewRequired?: boolean;
   qualityNotes?: string[];
-  status?: string;
+  status: string;
+  updatedAt: string;
   title: string;
   bodyHtml: string;
   bodyPlain: string;
@@ -59,9 +61,31 @@ const STEP_INFO: Record<Step, { label: string; hint: string; cta: string }> = {
   done: { label: '완료', hint: '이제 앱에서 발행 버튼만 누르면 끝이에요.', cta: '닫기' },
 };
 
+class DraftLoadError extends Error {}
+
+async function readDraft(postId: string): Promise<Draft> {
+  const post = encodeURIComponent(postId);
+  const r = await fetch(`/api/prepare?post=${post}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+  if (r.status === 401) {
+    window.location.assign('/login?next=' + encodeURIComponent('/prepare?post=' + post));
+    throw new DraftLoadError('로그인이 필요해요.');
+  }
+  if (r.status === 404) throw new DraftLoadError('초안을 찾을 수 없어요.');
+  if (r.status === 409) throw new DraftLoadError('이 글은 붙여넣을 수 없어요. 목록에서 상태를 확인해주세요.');
+  if (!r.ok) throw new DraftLoadError('초안을 불러오지 못했어요. 목록에서 다시 열어주세요.');
+  const d: Draft = await r.json();
+  if (!validPostVersion(d.updatedAt) || prepareMode(d.status, d.reviewRequired) === 'blocked') throw new DraftLoadError(POST_CONFLICT);
+  return d;
+}
+
 function PrepareInner() {
-  const params = useSearchParams();
-  const postId = params.get('post');
+  const postId = useSearchParams().get('post');
+  return <PostSteps key={postId} postId={postId} />;
+}
+
+function PostSteps({ postId }: { postId: string | null }) {
+  const active = useRef(false);
+  const copySequence = useRef(0);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [step, setStep] = useState<Step>('title');
   const [copied, setCopied] = useState(false);
@@ -95,9 +119,25 @@ function PrepareInner() {
     return () => { alive = false; };
   }, []);
 
+  async function stillCurrent(d: Draft) {
+    if (!postId || !active.current) return false;
+    try {
+      const latest = await readDraft(postId);
+      if (latest.updatedAt === d.updatedAt && latest.status === d.status && prepareMode(latest.status, latest.reviewRequired) === 'copy') {
+        return active.current;
+      }
+      throw new Error(POST_CONFLICT);
+    } catch {
+      if (active.current) setStatus({ tone: 'err', msg: '현재 초안 상태를 확인할 수 없어요. 목록에서 다시 열어주세요.' });
+      return false;
+    }
+  }
+
   async function sendToBlog() {
-    if (!draft || draft.reviewRequired || !isOneClickChannel(draft.channel)) return;
+    if (!draft || prepareMode(draft.status, draft.reviewRequired) !== 'copy' || !isOneClickChannel(draft.channel)
+      || oneClick.sending || saving || editing) return;
     setOneClick((s) => ({ ...s, sending: true, error: '' }));
+    if (!await stillCurrent(draft)) return;
     const res = await sendDraftToExtension({
       postId: postId ?? '',
       channel: draft.channel,
@@ -126,17 +166,20 @@ function PrepareInner() {
     setSaving(true);
     setEditErr('');
     const patch = step === 'title' ? { title: text } : { bodyPlain: text };
-    const res = await updatePostDraft(postId, patch).catch((e: Error) => ({ ok: false, error: e.message }));
+    const res = await updatePostDraft(postId, patch, draft.updatedAt)
+      .catch(() => ({ ok: false as const, error: '목록에서 저장 결과를 확인해주세요.' }));
+    if (!active.current) return;
     setSaving(false);
     if (!res.ok) {
       setEditErr(res.error ?? '저장하지 못했어요');
       return;
     }
     // 화면·클립보드를 고친 내용으로 즉시 맞춘다 — 저장만 되고 옛 글이 복사되면 최악이다
-    const next = step === 'title' ? { ...draft, title: text } : { ...draft, bodyPlain: text, bodyHtml: plainTextHtml(text) };
+    const next = { ...draft, updatedAt: res.updatedAt,
+      ...(step === 'title' ? { title: text } : { bodyPlain: text, bodyHtml: plainTextHtml(text) }) };
     setDraft(next);
     setEditing(false);
-    await copyCurrent(step, next);
+    await copyCurrent(step, next, true);
   }
 
   // 현재 단계에서 붙여넣을 전체 텍스트
@@ -154,10 +197,16 @@ function PrepareInner() {
     return '';
   }
 
-  async function copyCurrent(s: Step, d: Draft | null) {
+  async function copyCurrent(s: Step, d: Draft | null, fresh = false) {
+    if (!d || !active.current || prepareMode(d.status, d.reviewRequired) !== 'copy') return;
+    const sequence = ++copySequence.current;
+    setCopyOk(false);
+    setCopied(false);
     const text = contentFor(s, d);
     if (!text) return;
-    const ok = await copyToClipboard(text);
+    const valid = fresh ? undefined : stillCurrent(d).then((ok) => ok && active.current && sequence === copySequence.current);
+    const ok = await copyToClipboard(text, valid);
+    if (sequence !== copySequence.current || !active.current) return;
     setCopyOk(ok);
     if (ok) {
       setCopied(true);
@@ -170,24 +219,23 @@ function PrepareInner() {
       setStatus({ tone: 'err', msg: '잘못된 접근이에요. 대시보드에서 초안의 [붙여넣기 →]를 다시 눌러주세요.' });
       return;
     }
-    fetch(`/api/prepare?post=${encodeURIComponent(postId)}`, { signal: AbortSignal.timeout(15000) })
-      .then((r) => {
-        if (r.status === 401) {
-          window.location.assign(`/login?next=${encodeURIComponent(`/prepare?post=${postId}`)}`);
-        }
-        return r.ok ? r.json() : Promise.reject(new Error(String(r.status)));
-      })
+    let cancelled = false;
+    active.current = true;
+    readDraft(postId)
       .then((d: Draft) => {
+        if (cancelled) return;
         setDraft(d);
-        setPublication({ saving: false, confirmed: d.status === 'published', error: '' });
         const first = flowFor(d.channel)[0];
         setStep(first);
         // 로드 완료 = 즉시 상태 클리어. 자동복사는 베스트에포트(제스처 없으면
         // 브라우저가 거부/무한대기할 수 있어 status를 여기에 묶으면 로딩 필이 잔존)
         setStatus({ tone: 'ok', msg: '' });
-        if (!d.reviewRequired) void copyCurrent(first, d);
+        if (prepareMode(d.status, d.reviewRequired) === 'copy') void copyCurrent(first, d, true);
       })
-      .catch(() => setStatus({ tone: 'err', msg: '초안을 불러오지 못했어요. 대시보드에서 다시 열어주세요.' }));
+      .catch((error) => {
+        if (!cancelled) setStatus({ tone: 'err', msg: error instanceof DraftLoadError ? error.message : '초안을 불러오지 못했어요. 목록에서 다시 열어주세요.' });
+      });
+    return () => { cancelled = true; active.current = false; };
   }, [postId]);
 
   const flow = flowFor(draft?.channel);
@@ -198,6 +246,7 @@ function PrepareInner() {
   async function advance() {
     if (!draft || editing || saving || isDone) return;
     if (stepIdx === -1 || isLastStep) {
+      copySequence.current++;
       setStep('done');
       // 붙여넣기는 준비 단계다. 실제 게시 확인은 별도 버튼으로 저장한다.
       return;
@@ -234,23 +283,34 @@ function PrepareInner() {
   const previewClamped = previewText.length > 500 ? previewText.slice(0, 500) + '…' : previewText;
 
   async function confirmPublication() {
-    if (!postId || publication.saving || publication.confirmed) return;
+    if (!postId || !draft || prepareMode(draft.status, draft.reviewRequired) !== 'copy' || publication.saving || publication.confirmed) return;
     setPublication({ saving: true, confirmed: false, error: '' });
     try {
       const response = await fetch('/api/prepare', {
         signal: AbortSignal.timeout(15000),
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ post: postId, confirmed: true, externalUrl: externalUrl.trim() }),
+        body: JSON.stringify({ post: postId, confirmed: true, externalUrl: externalUrl.trim(), updatedAt: draft.updatedAt }),
       });
       const result = await response.json();
-      if (!response.ok || !result.ok) throw new Error(result.error || '저장하지 못했어요');
+      if (!response.ok || !result.ok || !result.updated || !validPostVersion(result.updatedAt)) {
+        setPublication({ saving: false, confirmed: false, error: result.error || '목록에서 저장 결과를 확인해주세요.' });
+        return;
+      }
+      setDraft({ ...draft, status: 'published', updatedAt: result.updatedAt });
       setPublication({ saving: false, confirmed: true, error: '' });
-    } catch (error) {
-      setPublication({ saving: false, confirmed: false, error: error instanceof Error ? error.message : '저장하지 못했어요' });
+    } catch {
+      setPublication({ saving: false, confirmed: false, error: '저장 결과를 확인할 수 없어요. 다시 게시하지 말고 목록에서 확인해주세요.' });
     }
   }
 
-  if (draft?.reviewRequired) return (
+  if (!draft || status.tone === 'err') return (
+    <main className="mx-auto max-w-xl p-6">
+      <p role={status.tone === 'err' ? 'alert' : 'status'}>{status.msg}</p>
+      <Link className="block mt-4" href="/posts">초안 목록으로</Link>
+    </main>
+  );
+
+  if (draft.reviewRequired) return (
     <main className="mx-auto max-w-xl p-6">
       <h1 className="text-xl font-semibold">게시 전에 초안을 확인해주세요</h1>
       <p className="my-4">내용과 문장 끝을 확인하고 필요한 부분을 고쳐주세요. 검토를 마칠 때까지 복사·게시 보조를 잠시 멈췄어요.</p>
@@ -267,9 +327,9 @@ function PrepareInner() {
         if (!postId) return;
         setSaving(true); setEditErr('');
         try {
-          const result = await updatePostDraft(postId, { title: reviewTitle ?? draft.title, bodyPlain: reviewBody ?? draft.bodyPlain });
+          const result = await updatePostDraft(postId, { title: reviewTitle ?? draft.title, bodyPlain: reviewBody ?? draft.bodyPlain }, draft.updatedAt);
           if (!result.ok) setEditErr(result.error ?? '저장하지 못했어요.');
-          else window.location.reload();
+          else if (active.current) window.location.reload();
         } catch { setEditErr('저장하지 못했어요. 다시 시도해주세요.'); }
         finally { setSaving(false); }
       }}>{saving ? '확인 중…' : '검토한 내용 저장'}</button>
@@ -333,7 +393,7 @@ function PrepareInner() {
             <button
               type="button"
               onClick={sendToBlog}
-              disabled={oneClick.sending}
+              disabled={oneClick.sending || saving || editing}
               className="btn-primary mt-6 w-full rounded-[var(--radius)] py-3.5 text-[15px] font-medium disabled:opacity-50"
             >
               {oneClick.sending ? '보내는 중…' : `⚡ ${ONE_CLICK_LABEL[draft.channel as OneClickChannel]}`}
@@ -343,13 +403,6 @@ function PrepareInner() {
             <p className="mt-2 text-[12.5px] text-[var(--color-bad)]">
               {oneClick.error} — 아래 순서대로 붙여넣으셔도 됩니다.
             </p>
-          )}
-
-          {status.msg && (
-            <div className="panel mt-6 flex items-center gap-2.5 rounded-[var(--radius)] p-3.5">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: status.tone === 'err' ? 'var(--color-bad)' : 'var(--color-fg-3)' }} />
-              <span className="text-[13px]" style={{ color: status.tone === 'err' ? 'var(--color-bad)' : 'var(--color-fg-3)' }}>{status.msg}</span>
-            </div>
           )}
 
           {/* 붙여넣을 내용 — 탭하면 다시 복사 (클립보드 유실 대비 핵심 안전장치) */}
@@ -411,14 +464,16 @@ function PrepareInner() {
             </div>
           )}
 
-          {draft && !editing && step !== 'tags' && (
+          {draft.status !== 'sent_to_owner' && !editing && step !== 'tags' && (
             <button
               type="button"
               onClick={() => {
+                copySequence.current++;
                 setEditErr('');
                 setEditText(step === 'title' ? (draft.title ?? '') : (draft.bodyPlain ?? ''));
                 setEditing(true);
               }}
+              disabled={oneClick.sending}
               className="mt-2 w-full rounded-full border border-[var(--color-hair)] py-2 text-[12.5px] text-[var(--color-fg-3)] transition hover:text-[var(--color-fg)]"
             >
               마음에 안 들면 · 고쳐서 쓰기
@@ -446,7 +501,7 @@ function PrepareInner() {
               </button>
             </>
           )}
-          {publication.error && <p role="alert" className="text-[13px] text-[var(--color-bad)]">{publication.error}</p>}
+          {publication.error && <p role="alert" className="text-[13px] text-[var(--color-bad)]">{publication.error} <Link href="/posts" className="underline">글 목록 보기</Link></p>}
           <Link href="/dashboard" className="btn-primary block w-full rounded-full py-3.5 text-center text-[14px] font-medium">
             대시보드로 돌아가기
           </Link>
@@ -516,7 +571,22 @@ function openAppWithFallback(scheme: string, webUrl: string) {
 }
 
 /** 성공 여부를 돌려준다 — 제스처 없는 자동복사는 모바일에서 흔히 거부되므로 UI가 정직해야 함 */
-async function copyToClipboard(text: string): Promise<boolean> {
+async function copyToClipboard(text: string, valid?: Promise<boolean>): Promise<boolean> {
+  // 모바일에서도 클릭 이벤트 안에서 복사를 시작하되, 서버의 현재 버전 확인이 끝나야 내용을 넘긴다.
+  if (valid && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    const blob = valid.then((ok) => {
+      if (!ok) throw new Error(POST_CONFLICT);
+      return new Blob([text], { type: 'text/plain' });
+    });
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+      return true;
+    } catch {
+      // ClipboardItem을 지원하지 않는 경우에도 실패한 검증은 우회하지 않는다.
+      await blob.catch(() => undefined);
+    }
+  }
+  if (valid && !await valid) return false;
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -528,9 +598,8 @@ async function copyToClipboard(text: string): Promise<boolean> {
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return ok;
+      try { return document.execCommand('copy'); }
+      finally { ta.remove(); }
     } catch {
       return false;
     }

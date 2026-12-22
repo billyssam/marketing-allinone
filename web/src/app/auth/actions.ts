@@ -3,6 +3,8 @@
 import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { safeAuthRedirect } from '@shared/auth-redirect';
+import { mailOrigin } from '@shared/request-origin';
+import { hasAuthSession, saveAccountPassword } from '@shared/auth-link';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/server';
 
 export type AuthState = { error?: string };
@@ -16,8 +18,9 @@ export async function signInWithEmail(_prev: AuthState, formData: FormData): Pro
   if (!email || !password) return { error: '이메일과 비밀번호를 입력하세요' };
 
   const supabase = await createClient();
-  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) return { error: translate(error.message) };
+  if (!hasAuthSession({ data, error })) return { error: NOT_READY };
   redirect(safeAuthRedirect(formData.get('next')));
 }
 
@@ -25,9 +28,11 @@ export async function signUpWithEmail(_prev: AuthState, formData: FormData): Pro
   if (!isSupabaseConfigured) return { error: NOT_READY };
   const email = String(formData.get('email') ?? '').trim();
   const password = String(formData.get('password') ?? '');
-  if (!email || password.length < 6) return { error: '비밀번호는 6자 이상이어야 합니다' };
+  if (!email) return { error: '이메일을 입력하세요' };
+  if (password.length < 6) return { error: '비밀번호는 6자 이상이어야 합니다' };
 
-  const origin = (await headers()).get('origin') ?? process.env.NEXT_PUBLIC_APP_URL;
+  const origin = mailOrigin(await headers());
+  if (!origin) return { error: NOT_READY };
   const supabase = await createClient();
   const { data, error } = await supabase.auth.signUp({
     email,
@@ -37,7 +42,9 @@ export async function signUpWithEmail(_prev: AuthState, formData: FormData): Pro
   if (error) return { error: translate(error.message) };
   // 확인메일 ON 프로젝트: 세션이 안 잡힘 → 온보딩으로 보내면 미들웨어가 튕김.
   // 세션 있으면(확인 OFF) 바로 온보딩, 없으면 "메일 확인" 안내.
+  if (!data.user?.id) return { error: NOT_READY };
   if (!data.session) redirect('/signup?notice=check-email');
+  if (!hasAuthSession({ data, error })) return { error: NOT_READY };
   redirect('/onboarding');
 }
 
@@ -47,7 +54,8 @@ export async function signInWithProvider(formData: FormData): Promise<void> {
   const notice = `/login?notice=social-soon&p=${provider}`;
   if (!isSupabaseConfigured || !['kakao', 'google'].includes(provider)) redirect(notice);
 
-  const origin = (await headers()).get('origin') ?? process.env.NEXT_PUBLIC_APP_URL;
+  const origin = mailOrigin(await headers());
+  if (!origin) redirect(notice);
   const supabase = await createClient();
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider,
@@ -86,9 +94,10 @@ export async function requestPasswordReset(_prev: AuthState, formData: FormData)
   const email = String(formData.get('email') ?? '').trim();
   if (!email) return { error: '이메일을 입력하세요' };
 
-  const origin = (await headers()).get('origin') ?? process.env.NEXT_PUBLIC_APP_URL;
+  const origin = mailOrigin(await headers());
+  if (!origin) return { error: NOT_READY };
   const supabase = await createClient();
-  // 실패해도 사용자에겐 동일 안내(존재하지 않는 계정을 구분해주지 않기 위해)
+  // 요청 접수와 메일 도착은 다르다. 계정 유무와 무관하게 같은 안내를 표시한다.
   const { error } = await supabase.auth.resetPasswordForEmail(email, {
     redirectTo: `${origin}/auth/callback?next=/reset-password`,
   });
@@ -97,22 +106,13 @@ export async function requestPasswordReset(_prev: AuthState, formData: FormData)
 }
 
 /** 메일 링크로 들어온 세션에서 새 비밀번호 저장 */
-export async function updatePassword(_prev: AuthState, formData: FormData): Promise<AuthState> {
+export async function updatePassword(expectedUserId: string, _prev: AuthState, formData: FormData): Promise<AuthState> {
   if (!isSupabaseConfigured) return { error: NOT_READY };
   const password = String(formData.get('password') ?? '');
   const confirm = String(formData.get('confirm') ?? '');
-  if (password.length < 6) return { error: '비밀번호는 6자 이상이어야 합니다' };
-  if (password !== confirm) return { error: '두 비밀번호가 서로 달라요' };
-
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  // 메일 링크 세션이 없으면(만료·직접 접근) 재요청으로 유도
-  if (!user) return { error: '재설정 링크가 만료됐어요. 메일을 다시 요청해주세요.' };
-
-  const { error } = await supabase.auth.updateUser({ password });
-  if (error) return { error: translate(error.message) };
+  const error = await saveAccountPassword(supabase.auth, expectedUserId, password, confirm);
+  if (error) return { error };
   redirect('/dashboard');
 }
 
@@ -125,6 +125,8 @@ export async function signOut(): Promise<void> {
 function translate(msg: string): string {
   const m = msg.toLowerCase();
   if (m.includes('invalid login')) return '이메일 또는 비밀번호가 올바르지 않습니다';
+  if (m.includes('email not confirmed')) return '먼저 메일함에서 가입 확인 링크를 열어주세요.';
+  if (m.includes('signup') && m.includes('disabled')) return '현재 신규 가입을 받지 않고 있어요.';
   if (m.includes('already registered') || m.includes('already been registered')) return '이미 가입된 이메일입니다';
   if (m.includes('invalid') && m.includes('email')) return '이메일 형식이 올바르지 않습니다';
   if (m.includes('rate limit')) return '잠시 후 다시 시도해주세요';

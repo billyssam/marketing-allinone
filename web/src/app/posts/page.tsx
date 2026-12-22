@@ -5,6 +5,7 @@ import { AppHeader } from '@/components/app-header';
 import { postDisplayTitle } from '@/lib/posts';
 import { relTime } from '@/lib/activity';
 import { UnpublishButton } from '@/components/unpublish-button';
+import { prepareMode, publicationUrl, validPostVersion } from '@shared/publication-proof';
 
 export const metadata = { title: '글 보관함' };
 
@@ -47,6 +48,15 @@ const CHANNEL_META: Record<string, { label: string; color: string }> = {
   threads: { label: '스레드', color: 'var(--color-fg-2)' },
 };
 
+function ReadFailure() {
+  return (
+    <main className="mx-auto max-w-md p-8">
+      <h1 className="h2" role="alert">글 목록을 불러오지 못했어요.</h1>
+      <a className="mt-4 block underline" href="/posts">목록 다시 불러오기</a>
+    </main>
+  );
+}
+
 export default async function PostsPage({ searchParams }: { searchParams: Promise<{ status?: string }> }) {
   const user = isSupabaseConfigured ? (await (await createClient()).auth.getUser()).data.user : null;
   if (!user) {
@@ -62,11 +72,12 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
   }
 
   const supabase = await createClient();
-  const { data: store } = await supabase
+  const { data: store, error: storeError } = await supabase
     .from('stores')
     .select('id, name')
     .eq('owner_id', user.id)
     .maybeSingle();
+  if (storeError) return <ReadFailure />;
   if (!store) redirect('/onboarding');
 
   const { status: rawStatus } = await searchParams;
@@ -85,7 +96,7 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
   // 카운트는 전체 기준 count 쿼리 — 글이 limit을 넘는 순간 표본이 곧 전체가 되던 문제 제거.
   const listQuery = supabase
     .from('posts')
-    .select('id, channel, title, body_plain, status, metadata, created_at, published_at, external_url')
+    .select('id, channel, title, body_plain, status, metadata, created_at, updated_at, published_at, external_url')
     .eq('store_id', store.id)
     .order('created_at', { ascending: false })
     .limit(LIST_LIMIT);
@@ -99,7 +110,10 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
     base().in('status', ARCHIVED_STATUSES),
   ]);
 
-  const posts = rowsRes.data ?? [];
+  if (rowsRes.error || !rowsRes.data || [allRes, draftRes, pubRes, archRes].some((r) => r.error || r.count == null)) {
+    return <ReadFailure />;
+  }
+  const posts = rowsRes.data;
   const now = Date.now();
   const visible = posts;
 
@@ -163,6 +177,8 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
             {visible.map((p) => {
               const ch = CHANNEL_META[p.channel as string] ?? { label: p.channel as string, color: 'var(--color-fg-3)' };
               const group = groupOf(p.status as string);
+              const mode = prepareMode(p.status, p.metadata?.reviewRequired);
+              const external = publicationUrl(p.external_url, p.channel);
               const isAuto = (p.metadata as { auto?: string } | null)?.auto === 'daily';
               return (
                 <div key={p.id as string} className="flex items-center gap-3 px-4 py-3.5 sm:gap-4 sm:px-5">
@@ -185,19 +201,19 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
                       group === 'published' ? 'text-[var(--color-good)]' : group === 'archived' ? 'text-[var(--color-fg-4)]' : 'text-[var(--color-amber)]'
                     }`}
                   >
-                    {p.metadata?.reviewRequired ? '내용 검토 필요' : STATUS_LABEL[p.status as string] ?? (p.status as string)}
+                    {mode === 'review' ? '내용 검토 필요' : STATUS_LABEL[p.status as string] ?? (p.status as string)}
                   </span>
-                  {group === 'draft' && (
+                  {mode !== 'blocked' && validPostVersion(p.updated_at) && (
                     <Link
                       href={`/prepare?post=${p.id}`}
                       className="btn-primary shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium"
                     >
-                      {p.metadata?.reviewRequired ? '검토·수정 →' : '붙여넣기 →'}
+                      {mode === 'review' ? '검토·수정 →' : '붙여넣기 →'}
                     </Link>
                   )}
-                  {group === 'published' && p.external_url && (
+                  {group === 'published' && external && (
                     <a
-                      href={p.external_url as string}
+                      href={external}
                       target="_blank"
                       rel="noreferrer"
                       className="shrink-0 rounded-full border border-[var(--color-hair-strong)] px-3.5 py-1.5 text-[12px] text-[var(--color-fg-2)] transition hover:text-[var(--color-fg)]"
@@ -207,7 +223,7 @@ export default async function PostsPage({ searchParams }: { searchParams: Promis
                   )}
                   {/* assisted 발행은 external_url이 없어 발행됨 글에 **버튼이 하나도 없었다**.
                       "완료는 눌렀는데 앱에서 발행은 안 한" 흔한 경우를 되돌릴 길이 필요하다. */}
-                  {group === 'published' && <UnpublishButton postId={p.id as string} />}
+                  {group === 'published' && validPostVersion(p.updated_at) && <UnpublishButton key={p.updated_at} postId={p.id as string} updatedAt={p.updated_at} />}
                 </div>
               );
             })}

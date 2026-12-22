@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyOAuthState as verifyState, verifyBoundOAuthState } from '@shared/channels/oauth-state';
+import { verifyBoundOAuthState } from '@shared/channels/oauth-state';
 import { createClient, createServiceClient } from '@/lib/supabase/server';
-import { oauthConfigOf, redirectUriFor } from '@shared/channels/oauth-config';
+import { FACEBOOK_GRAPH_BASE, oauthConfigOf, redirectUriFor } from '@shared/channels/oauth-config';
 import { verifyOAuthIdentity } from '@shared/channels/oauth-identity';
+import { saveVerifiedConnection } from '@shared/channels/save-connection';
+import { appOrigin } from '@shared/request-origin';
 import { exchangeSocialCode, threadsIdentity } from '@shared/channels/social-oauth';
 import { FACEBOOK_SELECTION_COOKIE, FACEBOOK_SELECTION_PATH, sealFacebookSelection } from '@shared/channels/facebook-selection';
 
@@ -17,34 +19,29 @@ export const runtime = 'nodejs';
  */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: string }> }) {
   const { channel } = await ctx.params;
-  const url = new URL(req.url);
-  const social = channel === 'facebook' || channel === 'threads';
+  const url = new URL(appOrigin(req));
+  url.search = req.nextUrl.search;
+  const cfg = oauthConfigOf(channel);
   const clearNonce = (response: NextResponse) => {
-    if (social) response.cookies.set(`maio_oauth_${channel}`, '', { httpOnly: true, secure: url.protocol === 'https:',
+    if (cfg) response.cookies.set(`maio_oauth_${channel}`, '', { httpOnly: true, secure: url.protocol === 'https:',
       sameSite: 'lax', path: `/api/connect/${channel}/callback`, maxAge: 0 });
     response.headers.set('Cache-Control', 'no-store');
     response.headers.set('Referrer-Policy', 'no-referrer');
     return response;
   };
-  const back = (q: string) => clearNonce(NextResponse.redirect(new URL(`/channels?${q}`, req.url)));
+  const back = (q: string) => clearNonce(NextResponse.redirect(new URL(`/channels?${q}`, url.origin)));
 
-  const cfg = oauthConfigOf(channel);
   if (!cfg) return back('error=unknown_channel');
 
   const clientId = process.env[cfg.clientIdEnv];
   const secret = process.env[cfg.clientSecretEnv];
   if (!clientId || !secret) return back('error=not_ready');
 
-  // 고객이 창을 닫거나 거부한 경우 — 에러가 아니다. 조용히 되돌린다.
-  if (!social && url.searchParams.get('error')) return back('canceled=1');
-
   const code = url.searchParams.get('code');
   const state = url.searchParams.get('state');
   if (!state || (!code && !url.searchParams.get('error'))) return back('error=connect_failed');
 
-  const verified = social
-    ? verifyBoundOAuthState(state, secret, channel, req.cookies.get(`maio_oauth_${channel}`)?.value)
-    : verifyState(state, secret);
+  const verified = verifyBoundOAuthState(state, secret, channel, req.cookies.get(`maio_oauth_${channel}`)?.value);
   // 🔴 서명이 안 맞으면 **남이 만든 링크**다. 절대 저장하지 않는다.
   if (!verified || verified.channel !== channel) return back('error=connect_failed');
   if (url.searchParams.get('error')) return back('canceled=1');
@@ -52,7 +49,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
 
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.redirect(new URL('/login', req.url));
+  if (!user) return clearNonce(NextResponse.redirect(new URL('/login', url.origin)));
 
   // state 의 매장이 **지금 로그인한 사람의 매장**인지 다시 확인한다(서명만 믿지 않는다)
   const { data: store } = await supabase.from('stores').select('id').eq('owner_id', user.id).maybeSingle();
@@ -69,11 +66,13 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
   };
 
   try {
-    if (channel === 'facebook' || channel === 'threads') {
+    const rows = { store_id: store.id, channel_id: channel, status: 'connected' };
+    const metadata = { connectedAt: new Date().toISOString(), via: channel, identityVerified: true };
+    if (channel === 'facebook' || channel === 'threads' || channel === 'instagram') {
       const token = await exchangeSocialCode(channel, cfg, { clientId, secret, code, redirectUri: redirectUriFor(url.origin, channel) });
       if (channel === 'facebook') {
         const pending = sealFacebookSelection(user.id, store.id, token, secret);
-        const response = NextResponse.redirect(new URL(FACEBOOK_SELECTION_PATH, req.url));
+        const response = NextResponse.redirect(new URL(FACEBOOK_SELECTION_PATH, url.origin));
         response.cookies.set(FACEBOOK_SELECTION_COOKIE, pending, {
           httpOnly: true, secure: url.protocol === 'https:', sameSite: 'lax',
           path: FACEBOOK_SELECTION_PATH, maxAge: 600,
@@ -82,17 +81,34 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
         response.headers.set('Referrer-Policy', 'no-referrer');
         return clearNonce(response);
       }
-      const identity = await threadsIdentity(token.accessToken, token.subjectId);
-      const { error } = await admin.from('channel_connections').upsert({
-        store_id: store.id, channel_id: channel, status: 'connected', external_id: identity.externalId,
+      const identity = channel === 'threads'
+        ? await threadsIdentity(token.accessToken, token.subjectId)
+        : await verifyOAuthIdentity(channel, token.accessToken);
+      let metaAppUserId: string | undefined;
+      if (channel === 'instagram') {
+        // The Facebook Login subject used for data deletion is distinct from
+        // the Instagram professional account that receives content.
+        const subjectResponse = await fetch(`${FACEBOOK_GRAPH_BASE}/me?fields=id`, {
+          headers: { Authorization: `Bearer ${token.accessToken}` }, signal: AbortSignal.timeout(10_000),
+          redirect: 'error', cache: 'no-store',
+        });
+        const subject = await subjectResponse.json();
+        if (!subjectResponse.ok || subject?.error || typeof subject?.id !== 'string' || !/^\d+$/.test(subject.id)) {
+          throw new Error('앱 사용자 식별자를 확인하지 못했습니다.');
+        }
+        metaAppUserId = subject.id;
+      }
+      const saved = await saveVerifiedConnection(admin, {
+        ...rows, external_id: identity.externalId,
         access_token: token.accessToken, refresh_token: null,
         expires_at: new Date(token.issuedAt + token.expiresIn * 1000).toISOString(),
-        metadata: { connectedAt: new Date().toISOString(), via: channel, identityVerified: true,
-          permissionMode: 'read', tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn },
-      }, { onConflict: 'store_id,channel_id' });
-      if (error) { await logFail('연결 정보 저장 실패'); return back('error=connect_failed'); }
+        metadata: { ...metadata, tokenIssuedAt: token.issuedAt, tokenLifetimeSeconds: token.expiresIn,
+          ...(metaAppUserId ? { metaAppUserId } : { permissionMode: 'read' }) },
+      });
+      if (!saved) { await logFail('연결 정보 저장 실패'); return back('error=connect_failed'); }
       return back(`connected=${channel}`);
     }
+    if (channel !== 'google_business') return back('error=unknown_channel');
     const origin = url.origin;
     const form = new URLSearchParams({
       client_id: clientId,
@@ -104,7 +120,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
     const res = await fetch(cfg.tokenUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: form,
+      body: form, signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store',
     });
     const text = await res.text();
     if (!res.ok) {
@@ -112,40 +128,19 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ channel: st
       await logFail(`token HTTP ${res.status}`);
       return back('error=connect_failed');
     }
-    const token = JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number };
-    if (!token.access_token) {
-      await logFail('토큰 응답에 access_token 이 없다');
+    const token = JSON.parse(text);
+    if (token?.error || typeof token?.access_token !== 'string' || !token.access_token || /\s/.test(token.access_token)
+      || !Number.isSafeInteger(token.expires_in) || token.expires_in <= 0
+      || typeof token.refresh_token !== 'string' || !token.refresh_token || /\s/.test(token.refresh_token)) {
+      await logFail('구글 계정 연결에 필요한 토큰 정보가 올바르지 않습니다');
       return back('error=connect_failed');
     }
-
+    const expiresAt = new Date(Date.now() + token.expires_in * 1000).toISOString();
     const identity = await verifyOAuthIdentity(channel, token.access_token);
-    let metaAppUserId: string | undefined;
-    if (channel === 'instagram') {
-      const subjectResponse = await fetch('https://graph.facebook.com/v21.0/me?fields=id', {
-        headers: { Authorization: `Bearer ${token.access_token}` }, signal: AbortSignal.timeout(10000),
-      });
-      const subject = await subjectResponse.json();
-      if (!subjectResponse.ok || typeof subject.id !== 'string' || !/^\d+$/.test(subject.id)) {
-        throw new Error('앱 사용자 식별자를 확인하지 못했습니다.');
-      }
-      metaAppUserId = subject.id;
-    }
-    const rows = [{
-      store_id: store.id,
-      channel_id: channel,
-      status: 'connected',
-      external_id: identity.externalId,
-      access_token: token.access_token,
-      refresh_token: token.refresh_token ?? null,
-      expires_at: token.expires_in ? new Date(Date.now() + token.expires_in * 1000).toISOString() : null,
-      metadata: { connectedAt: new Date().toISOString(), via: channel, identityVerified: true,
-        ...(metaAppUserId ? { metaAppUserId } : {}) },
-    }];
-    const { error } = await admin
-      .from('channel_connections')
-      .upsert(rows, { onConflict: 'store_id,channel_id' });
-    if (error) {
-      await logFail(`저장 실패: ${error.message}`);
+    const saved = await saveVerifiedConnection(admin, { ...rows, external_id: identity.externalId,
+      access_token: token.access_token, refresh_token: token.refresh_token, expires_at: expiresAt, metadata });
+    if (!saved) {
+      await logFail('연결 정보 저장 실패');
       return back('error=connect_failed');
     }
 

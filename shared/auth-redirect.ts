@@ -6,7 +6,8 @@ export function safeAuthRedirect(value: unknown, fallback = '/dashboard'): strin
     const decoded = decodeURIComponent(value);
     if (decoded.startsWith('//') || /[\\\u0000-\u0020]/.test(decoded)) return fallback;
     const url = new URL(value, 'https://app.invalid');
-    if (url.origin !== 'https://app.invalid') return fallback;
+    // URL 정규화 후에도 상대 경로여야 한다. 이동 시 pathname을 다시 해석한다.
+    if (url.origin !== 'https://app.invalid' || decodeURIComponent(url.pathname).startsWith('//')) return fallback;
     return url.pathname + url.search;
   } catch {
     return fallback;

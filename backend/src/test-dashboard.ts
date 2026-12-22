@@ -19,6 +19,7 @@
  *
  * 사용법: npx tsx src/test-dashboard.ts --url=https://marketing-allinone.vercel.app
  */
+import { runScreen, screenLogin, screenOrigin, type ScreenOwner } from './screen-fixture.js';
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
@@ -27,12 +28,8 @@ import { chromium, type Page } from 'playwright';
 loadEnv({ path: resolve(process.cwd(), '../web/.env.local'), quiet: true });
 loadEnv({ quiet: true });
 
-const BASE = process.argv.find((a) => a.startsWith('--url='))?.split('=')[1] ?? 'http://localhost:3500';
-const CLEANUP_ONLY = process.argv.includes('--cleanup-only');
-const KEEP = process.argv.includes('--keep');
+const BASE = screenOrigin(process.argv.find(a => a.startsWith('--url='))?.slice(6) ?? 'http://localhost:3500');
 
-const OWNER = { email: 'dash-test@example.com', store: '대시보드검증 매장' };
-const PASSWORD = 'DashTest!2026';
 const DAY = 86_400_000;
 
 const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
@@ -62,32 +59,8 @@ function metric(screen: string, label: string): number {
   return m ? Number(m[1].replace(/,/g, '')) : -1;
 }
 
-async function cleanup() {
-  const { data: stores } = await sb.from('stores').select('id').eq('name', OWNER.store);
-  for (const s of stores ?? []) {
-    for (const t of ['posts', 'reviews', 'regulars', 'channel_connections']) {
-      await sb.from(t).delete().eq('store_id', s.id);
-    }
-    await sb.from('stores').delete().eq('id', s.id);
-  }
-  const { data: users } = await sb.auth.admin.listUsers({ page: 1, perPage: 200 });
-  for (const u of users?.users ?? []) if (u.email === OWNER.email) await sb.auth.admin.deleteUser(u.id);
-}
-
-async function main() {
-  if (CLEANUP_ONLY) { await cleanup(); console.log('정리 완료'); return; }
-  await cleanup();
-
-  const { data: created, error } = await sb.auth.admin.createUser({
-    email: OWNER.email, password: PASSWORD, email_confirm: true,
-  });
-  if (error || !created?.user) throw new Error(`계정 생성 실패: ${error?.message}`);
-  const { data: store, error: sErr } = await sb.from('stores').insert({
-    owner_id: created.user.id, name: OWNER.store, industry_id: 'cafe',
-    onboarded_at: new Date(Date.now() - 30 * DAY).toISOString(),
-  }).select('id').single();
-  if (sErr || !store) throw new Error(`매장 생성 실패: ${sErr?.message}`);
-
+async function main(owner: ScreenOwner) {
+  const store = { id: owner.storeId };
   /**
    * 실제 크론이 만드는 모양 그대로:
    *  - 매일 2채널 초안이 나온다
@@ -155,14 +128,7 @@ async function main() {
   const page = await ctx.newPage();
 
   try {
-    const { data: link } = await sb.auth.admin.generateLink({
-      type: 'recovery', email: OWNER.email,
-      options: { redirectTo: `${BASE}/auth/callback?next=/dashboard` },
-    });
-    await page.goto(link!.properties!.action_link, { waitUntil: 'domcontentloaded' });
-    await page.waitForURL(/\/dashboard/, { timeout: 30_000 }).catch(() => {});
-    await page.waitForTimeout(2000);
-    if (!page.url().includes('/dashboard')) await page.goto(`${BASE}/dashboard`, { waitUntil: 'domcontentloaded' });
+    await screenLogin(page, BASE, '/dashboard', owner);
     const screen = await text(page);
     if (/로그인하세요/.test(screen)) throw new Error('로그인 실패 — 이후 판정이 무의미');
 
@@ -200,16 +166,18 @@ async function main() {
     const expectedRate = Math.round(((pos ?? 0) / (total ?? 1)) * 100);
     check('리뷰 긍정률이 전체 집계와 같다',
       new RegExp(`리뷰 긍정률\\s+${expectedRate}\\b`).test(screen),
-      `기대 ${expectedRate}% · 화면: ${/리뷰 긍정률[^·]{0,18}/.exec(screen)?.[0] ?? '표시없음'}`);
+      `기대 ${expectedRate}% · 화면 ${metric(screen, '리뷰 긍정률')}%`);
 
   } finally {
     await browser.close();
-    if (!KEEP) await cleanup();
   }
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${'━'.repeat(56)}\n검증 ${results.length}건 · 통과 ${results.length - failed.length} · 실패 ${failed.length}`);
-  if (failed.length) process.exit(1);
+  if (failed.length) process.exitCode = 1;
 }
 
-main().catch((e) => { console.error('검증 실패:', e instanceof Error ? e.message : e); process.exit(1); });
+runScreen(sb, 'dashboard', main).catch(() => {
+  console.error('검증 실패 — QA 준비, 로그인, 화면 또는 정리 결과를 확인하세요.');
+  process.exitCode = 1;
+});

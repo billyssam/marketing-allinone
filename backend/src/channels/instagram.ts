@@ -1,11 +1,39 @@
-import type { ChannelAdapter, Connection, DraftContent, Metrics, PublishResult, StoreContext } from '../../../shared/channels/adapter.js';
+import type { ChannelAdapter, Connection, DraftContent, PublishResult, StoreContext } from '../../../shared/channels/adapter.js';
+import { FACEBOOK_GRAPH_BASE as GRAPH } from '../../../shared/channels/oauth-config.js';
+import { verifyOAuthIdentity } from '../../../shared/channels/oauth-identity.js';
+import { socialConnectionUsable } from '../../../shared/channels/social-oauth.js';
 
-/**
- * 인스타그램 — 완전 자동 (Meta Graph API).
- * 발행 2단계: ①미디어 컨테이너 생성 → ②publish.
- * 예약은 우리 스케줄러가 scheduledFor에 맞춰 호출.
- */
-const GRAPH = 'https://graph.facebook.com/v21.0';
+const idPattern = /^\d+$/;
+const tagPattern = /#[\p{L}\p{M}\p{N}_]+/gu;
+
+// Facebook Login /media accepts up to 2,200 characters, 30 hashtags, 20 mentions.
+// Check the assembled caption. A longer tag (e.g. #서울역) does not cover #서울.
+function imageCaption(draft: DraftContent): string | null {
+  const body = draft.bodyPlain ?? '';
+  const seen = new Set((body.match(tagPattern) ?? []).map(tag => tag.toLowerCase()));
+  const extra: string[] = [];
+  for (const input of draft.tags ?? []) {
+    const tag = input.trim().replace(/^#+/, '').trim();
+    if (!tag) continue;
+    if (!/^[\p{L}\p{M}\p{N}_]+$/u.test(tag)) return null;
+    const label = `#${tag}`;
+    if (!seen.has(label.toLowerCase())) extra.push(label);
+    seen.add(label.toLowerCase());
+  }
+  const caption = [body, extra.join(' ')].filter(Boolean).join('\n\n');
+  if ([...caption].length > 2200 || (caption.match(tagPattern)?.length ?? 0) > 30
+    || (caption.match(/(?:^|[^\w.])@[\w.]+/g)?.length ?? 0) > 20) return null;
+  return caption;
+}
+
+async function canPublish(conn: Connection): Promise<boolean> {
+  if (conn.channelId !== 'instagram' || !conn.accessToken || conn.metadata?.permissionMode === 'read'
+    || !socialConnectionUsable({ channel_id: conn.channelId, status: conn.status, access_token: conn.accessToken,
+      external_id: conn.externalId, expires_at: conn.expiresAt })) return false;
+  // Permissions or the Instagram account attached to a Page can change after OAuth.
+  try { return (await verifyOAuthIdentity('instagram', conn.accessToken)).externalId === conn.externalId; }
+  catch { return false; }
+}
 
 export const instagramAdapter: ChannelAdapter = {
   id: 'instagram',
@@ -15,67 +43,64 @@ export const instagramAdapter: ChannelAdapter = {
     // OAuth 콜백에서 받은 장기 토큰 + IG Business Account ID 저장
     const igUserId = credentials?.igUserId;
     const token = credentials?.accessToken;
-    return {
+    const connection: Connection = {
       channelId: 'instagram',
       storeId: store.storeId,
-      status: igUserId && token ? 'connected' : 'pending',
+      status: 'connected',
       externalId: igUserId,
       accessToken: token,
       expiresAt: credentials?.expiresAt,
     };
+    return await canPublish(connection) ? connection
+      : { channelId: 'instagram', storeId: store.storeId, status: 'pending' };
   },
 
   async publish(conn: Connection, draft: DraftContent): Promise<PublishResult> {
-    if (!conn.externalId || !conn.accessToken) {
-      return { mode: 'auto', ok: false, error: '인스타 연결 정보 없음' };
-    }
     const image = draft.images?.[0]?.url;
-    if (!image) return { mode: 'auto', ok: false, error: '이미지 필요' };
-    const caption = [draft.bodyPlain ?? '', [...new Set((draft.tags ?? []).map((t) => t.replace(/^#+/, '').trim()).filter(Boolean))]
-      .filter((tag) => !(draft.bodyPlain ?? '').includes(`#${tag}`)).map((t) => `#${t}`).join(' ')].filter(Boolean).join('\n\n');
-
-    let published = false;
+    if (!image || draft.images?.length !== 1) return { mode: 'auto', ok: false, error: '이미지 한 장을 선택해주세요.' };
     try {
-      // 1) 컨테이너 생성
-      const createRes = await fetch(`${GRAPH}/${conn.externalId}/media`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${conn.accessToken}` },
-        body: JSON.stringify({ image_url: image, caption }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const created = await createRes.json();
-      if (!createRes.ok || !created.id) throw new Error('컨테이너 생성 실패');
+      const url = new URL(image);
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error();
+    } catch { return { mode: 'auto', ok: false, error: '이미지의 HTTPS 주소를 확인해주세요.' }; }
+    const caption = imageCaption(draft);
+    if (caption === null) return { mode: 'auto', ok: false, error: '본문 길이와 해시태그·멘션 형식 및 개수를 확인해주세요.' };
+    if (!await canPublish(conn)) {
+      return { mode: 'auto', ok: false, error: '인스타그램 계정과 게시 권한을 다시 확인해주세요.' };
+    }
 
-      // 2) 발행
-      const pubRes = await fetch(`${GRAPH}/${conn.externalId}/media_publish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${conn.accessToken}` },
-        body: JSON.stringify({ creation_id: created.id }),
-        signal: AbortSignal.timeout(15000),
+    const headers = { Authorization: `Bearer ${conn.accessToken}` };
+    const request = async (path: string, body?: object) => {
+      const response = await fetch(`${GRAPH}/${path}`, {
+        method: body ? 'POST' : 'GET', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(15_000),
+        headers: body ? { ...headers, 'Content-Type': 'application/json' } : headers,
+        body: body ? JSON.stringify(body) : undefined,
       });
-      const pub = await pubRes.json();
-      if (!pubRes.ok || !pub.id) throw new Error('발행 실패');
-      published = true;
-
-      const proof = await fetch(`${GRAPH}/${encodeURIComponent(pub.id)}?fields=permalink`, {
-        headers: { Authorization: `Bearer ${conn.accessToken}` }, signal: AbortSignal.timeout(15000),
-      });
-      const posted = await proof.json();
-      if (!proof.ok || typeof posted.permalink !== 'string' || !/^https:\/\/(?:www\.)?instagram\.com\/(?:p|reel)\/[^/?#]+\//.test(posted.permalink)) {
-        // Publishing already succeeded. Never report an ordinary retryable error
-        // here: that would encourage posting the same media twice.
-        return { mode: 'auto', ok: true, error: '게시 요청은 완료됐지만 주소를 확인하지 못했어요. 인스타그램에서 확인한 뒤 다시 게시하지 마세요.' };
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!data || data.error) throw new Error();
+      return data;
+    };
+    let publishRequested = false;
+    try {
+      const created = await request(`${conn.externalId}/media`, { image_url: image, caption });
+      if (typeof created.id !== 'string' || !idPattern.test(created.id)) throw new Error();
+      // A transport failure after this point does not prove that no post was created.
+      publishRequested = true;
+      const pub = await request(`${conn.externalId}/media_publish`, { creation_id: created.id });
+      if (typeof pub.id !== 'string' || !idPattern.test(pub.id)) throw new Error();
+      const posted = await request(`${pub.id}?fields=id,permalink`);
+      if (posted.id !== pub.id || typeof posted.permalink !== 'string'
+        || !/^https:\/\/(?:www\.)?instagram\.com\/(?:p|reel)\/[A-Za-z0-9_-]+\/?$/.test(posted.permalink)) {
+        throw new Error();
       }
       return { mode: 'auto', ok: true, externalUrl: posted.permalink };
-    } catch (e) {
-      return { mode: 'auto', ok: published, error: published
-        ? '게시 요청은 완료됐지만 주소 확인에 실패했어요. 인스타그램에서 확인하고 다시 게시하지 마세요.'
-        : '게시 결과를 확인하지 못했어요. 인스타그램에서 중복 여부를 먼저 확인해주세요.' };
+    } catch {
+      return publishRequested
+        ? { mode: 'auto', ok: false, requiresReconciliation: true,
+          error: '게시 결과나 주소를 확인하지 못했어요. 다시 게시하지 말고 인스타그램에서 먼저 확인해주세요.' }
+        : { mode: 'auto', ok: false, error: '이미지 준비에 실패해 게시 요청을 보내지 않았어요.' };
     }
   },
 
-  async fetchMetrics(conn: Connection, range): Promise<Metrics> {
-    // insights: reach, impressions 등 (me/insights 경로)
-    return { channelId: 'instagram', range };
-  },
+  // Insights retrieval is not implemented. Do not advertise an empty result as metrics.
 };

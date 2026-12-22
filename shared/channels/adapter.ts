@@ -44,6 +44,8 @@ export type PublishMode = 'auto' | 'assisted';
 export interface PublishResult {
   mode: PublishMode;
   ok: boolean;
+  /** 게시 요청이 접수됐을 수 있다. 확인 전 자동 재시도 금지. */
+  requiresReconciliation?: boolean;
   /** auto: 발행된 URL */
   externalUrl?: string;
   /** assisted: 사장님에게 보낼 딥링크 + 클립보드에 담을 내용 */

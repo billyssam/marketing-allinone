@@ -18,7 +18,7 @@
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
-import { authConfigurationProblems, type AuthHealthSettings } from '../../shared/auth-health';
+import { authConfigurationProblems, matchesRecoveryCallback, type AuthHealthSettings } from '../../shared/auth-health';
 
 loadEnv({ path: resolve(process.cwd(), '../web/.env.local') });
 loadEnv();
@@ -61,16 +61,14 @@ async function checkRedirectAllowList() {
       return;
     }
     const link = data.properties?.action_link ?? '';
-    const actual = link ? new URL(link).searchParams.get('redirect_to') : null;
-    const ok = !!actual && new URL(actual).origin === new URL(appUrl).origin;
-    if (ok) {
-      console.log(`✅ 리다이렉트 허용목록 — 운영 주소 정상 (${new URL(appUrl).origin})`);
+    if (matchesRecoveryCallback(link, appUrl)) {
+      console.log('✅ 비밀번호 복구 링크의 운영 주소·콜백 경로·최종 목적지 일치');
     } else {
       // 토큰이 포함된 링크 전체는 절대 출력하지 않는다(CI 로그에 남으면 그 자체가 사고).
       problems.push(
         [
-          `리다이렉트 허용목록에 운영 주소가 없음 → 실제 redirect_to=${actual ? decodeURIComponent(actual) : '(없음)'}`,
-          `  영향: 비밀번호 재설정 메일·가입 확인 메일·카카오/구글 OAuth 콜백이 전부 죽은 주소로 감`,
+          '비밀번호 복구 링크에서 운영 주소·콜백 경로·최종 목적지를 확인하지 못했습니다.',
+          '  가입 확인 메일과 소셜 로그인 콜백도 별도로 점검해주세요.',
           `  조치: Supabase → Authentication → URL Configuration`,
           `        Site URL = ${appUrl}`,
           `        Redirect URLs에 ${appUrl}/** 추가`,

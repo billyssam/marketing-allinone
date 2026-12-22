@@ -4,7 +4,7 @@ import { generateForStore } from '@/lib/generate';
 import { contentChannelsFor, type ChannelId } from '@shared/channels/registry';
 import type { DraftInput } from '@shared/content-engine/types';
 import { generationFailure } from '@shared/generation-error';
-import { GenerationReservationError } from '@shared/generation-reservation';
+import { GenerationReservationError, MANUAL_GENERATION_LIMIT } from '@shared/generation-reservation';
 import { generationInput } from '@shared/generation-input';
 import { sameOriginRequest } from '@shared/request-origin';
 
@@ -72,9 +72,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // 수동 생성 일일 상한 — 한 매장이 연타로 Gemini 무료 쿼터(flash 20/일)를 고갈시키면
-  // 다른 매장의 아침 크론 품질까지 죽는다(멀티테넌트 공정성). 크론 생성(auto:daily)은 제외.
-  const MANUAL_DAILY_LIMIT = 8;
+  // Existing manual blog posts count toward the shared daily guard, even if created before reservations.
   const kstDayStart = new Date(
     Math.floor((Date.now() + 9 * 3600_000) / 86_400_000) * 86_400_000 - 9 * 3600_000,
   ).toISOString();
@@ -85,11 +83,11 @@ export async function POST(req: NextRequest) {
     .eq('channel', 'blog')
     .gte('created_at', kstDayStart)
     .or('metadata->>auto.is.null,metadata->>auto.neq.daily');
-  if (countError) return NextResponse.json({ error: '생성 상태를 확인하지 못했어요. 잠시 후 다시 시도해주세요.' }, { status: 503 });
-  if ((manualToday ?? 0) >= MANUAL_DAILY_LIMIT) {
+  if (countError || manualToday === null) return NextResponse.json({ error: '생성 상태를 확인하지 못했어요. 잠시 후 다시 시도해주세요.' }, { status: 503 });
+  if (manualToday >= MANUAL_GENERATION_LIMIT) {
     return NextResponse.json(
       {
-        error: `오늘 직접 생성 한도(${MANUAL_DAILY_LIMIT}회)를 다 썼어요. 내일 아침 자동 초안이 준비되고, 한도도 다시 채워져요.`,
+        error: `오늘 직접 생성 한도(${MANUAL_GENERATION_LIMIT}회)를 다 썼어요. 내일 다시 이용해주세요.`,
       },
       { status: 429 },
     );
@@ -100,8 +98,8 @@ export async function POST(req: NextRequest) {
   if (!channels?.length) {
     const { data: selections, error: selectionsError } = await supabase.from('channel_connections')
       .select('channel_id').eq('store_id', store.id);
-    if (selectionsError) return NextResponse.json({ error: '선택한 초안 채널을 확인하지 못했어요. 잠시 후 다시 시도해주세요.' }, { status: 503 });
-    channels = contentChannelsFor((selections ?? []).map((selection) => selection.channel_id));
+    if (selectionsError || !selections) return NextResponse.json({ error: '선택한 초안 채널을 확인하지 못했어요. 잠시 후 다시 시도해주세요.' }, { status: 503 });
+    channels = contentChannelsFor(selections.map((selection) => selection.channel_id));
   }
 
   try {

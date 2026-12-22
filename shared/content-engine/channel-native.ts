@@ -109,7 +109,7 @@ async function repairFactlessChannels(
     const body = out[c]?.bodyPlain;
     if (!body) return [];
     const voice = notOwnerVoice(body, input.store.name);
-    if (voice) return [{ c, kind: 'voice', detail: `사장님 말투가 아님("${voice}")` }];
+    if (voice) return [{ c, kind: 'voice', detail: '사장님 말투가 아님' }];
     if (FACT_REQUIRED.includes(c) && !hasConcreteFact(body)) {
       return [{ c, kind: 'fact', detail: '가격·영업시간이 하나도 없음' }];
     }
@@ -157,7 +157,8 @@ ${out[c]!.bodyPlain}
 { "bodyPlain": "..." }`,
         configuredModel,
       );
-      const body = String(JSON.parse(res.response.text())?.bodyPlain ?? '');
+      const candidate = JSON.parse(res.response.text())?.bodyPlain;
+      const body = typeof candidate === 'string' ? candidate.trim() : '';
       const fixed = !body
         ? false
         : kind === 'fact'
@@ -175,8 +176,8 @@ ${out[c]!.bodyPlain}
         console.warn(`[native] ${c}: 재작성해도 목표 미달이나 ${body.length}자로 늘어 채택`);
         continue;
       }
-    } catch (e) {
-      console.warn(`[native] ${c} 재작성 실패: ${(e as Error).message?.slice(0, 120)}`);
+    } catch {
+      console.warn(`[native] ${c} 재작성 실패`);
     }
 
     if (kind === 'fact') {
@@ -444,21 +445,15 @@ tags는 인스타에만 (해시태그용, # 없이 단어만, 최대 20). 나머
     }
     const out: Partial<Record<ChannelId, NativeVersion>> = {};
     for (const c of targets) {
-      if (parsed[c]?.bodyPlain) {
+      const body = parsed[c]?.bodyPlain;
+      if (typeof body === 'string' && body.trim()) {
         // 플랫폼 하드 리밋으로 안전 트림 — flash-lite가 권장 길이를 넘겨도 발행이 깨지지 않게
-        const bodyPlain = clampForChannel(c, String(parsed[c].bodyPlain));
-        // 사실 날조 조기 경보(차단 X, 로그) — 주소·가격 숫자가 원본과 달라지면 손님이 못 찾아온다.
-        // 비교 대상에 **주입한 사실 블록도 포함**한다. 블로그 발췌(앞 1,400자)에 없어도
-        // 우리가 프롬프트로 넘긴 가격·영업시간은 정당한 출처다 —
-        // 빼놓으면 눈꽃빙수 12,000원 같은 실제 메뉴가가 매번 날조로 찍혀,
-        // 진짜 날조가 그 소음에 묻힌다(2026-08-13 실측: 3개 채널이 동시에 오탐).
-        const madeUp = fabricatedNumbers(`${plain} ${master.title} ${facts}`, bodyPlain);
-        if (madeUp.length) console.warn(`[native] ${c}: 원본에 없는 숫자 ${madeUp.join(', ')} — 사실 확인 필요`);
+        const bodyPlain = clampForChannel(c, body.trim());
         // 인스타 해시태그: 과다는 스팸 신호 → 최대 20개로 하드 캡(중복·빈 값 제거)
-        const rawTags: unknown[] | undefined = Array.isArray(parsed[c].tags) ? parsed[c].tags : undefined;
+        const rawTags = c === 'instagram' && Array.isArray(parsed[c].tags) ? parsed[c].tags : undefined;
         const tags: string[] | undefined = rawTags
           ? dropFabricatedRegionTags(
-              [...new Set(rawTags.map((t) => String(t).replace(/^#/, '').trim()).filter((t): t is string => t.length > 0))],
+              [...new Set(rawTags.filter((t): t is string => typeof t === 'string').map(t => t.replace(/^#/, '').trim()).filter(Boolean))],
               input.place?.address || input.store.address,
             ).slice(0, 20)
           : undefined;
@@ -469,10 +464,18 @@ tags는 인스타에만 (해시태그용, # 없이 단어만, 최대 20). 나머
       console.warn(`[native] 응답에 유효 채널이 없음(요청 ${targets.join(',')}) — 규칙 폴백으로 진행`);
     }
     await repairFactlessChannels(out, targets, input, genAI, model, config?.model);
+    // Audit the final rewrite too. An earlier check misses a later replacement of a price or address.
+    for (const c of targets) {
+      const ver = out[c];
+      if (ver && fabricatedNumbers(`${plain} ${master.title} ${facts}`, [ver.bodyPlain, ...(ver.tags ?? [])].join(' ')).length) {
+        delete out[c];
+        console.warn(`[native] ${c} 원본에 없는 숫자 감지. 원문 기반 초안 사용`);
+      }
+    }
     return out;
-  } catch (e) {
+  } catch {
     // 폴백은 유지하되 반드시 흔적을 남긴다 — 캡션이 조용히 블로그 자르기로 나가는 걸 막기 위해
-    console.warn(`[native] 재작성 실패 → 규칙 폴백: ${(e as Error).message?.slice(0, 200)}`);
+    console.warn('[native] 재작성 실패 → 규칙 폴백');
     return {};
   }
 }

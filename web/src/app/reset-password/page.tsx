@@ -1,56 +1,26 @@
-'use client';
-
-import { useActionState } from 'react';
+import Link from 'next/link';
 import { updatePassword } from '@/app/auth/actions';
+import { createClient, isSupabaseConfigured } from '@/lib/supabase/server';
+import { ResetPasswordForm } from './reset-form';
 
-/** 메일 링크(/auth/callback?next=/reset-password)로 들어와 새 비밀번호를 정하는 화면 */
-export default function ResetPasswordPage() {
-  const [state, action, pending] = useActionState(updatePassword, {});
+export default async function ResetPasswordPage() {
+  if (isSupabaseConfigured) {
+    const supabase = await createClient();
+    const { data: { user }, error } = await supabase.auth.getUser();
+    // 폼을 열었을 때 확인한 계정과 제출 시점 계정이 같아야 한다.
+    if (!error && user?.id) return <ResetPasswordForm saveAction={updatePassword.bind(null, user.id)} />;
+  }
 
   return (
-    <main className="flex min-h-screen items-center justify-center px-5 py-12">
-      <div className="w-full max-w-sm">
-        <span className="grid h-8 w-8 place-items-center rounded-lg bg-[var(--color-amber)] font-mono text-[14px] font-semibold text-[var(--color-amber-ink)]">
-          ㅁ
-        </span>
-
-        <h1 className="h2 mt-8">새 비밀번호를 정해주세요</h1>
-        <p className="mt-2 text-[14px] leading-relaxed text-[var(--color-fg-2)]">
-          6자 이상이면 됩니다. 저장하면 바로 대시보드로 들어가요.
+    <main className="flex min-h-[100dvh] items-center justify-center px-5">
+      <div className="w-full max-w-sm text-center">
+        <h1 className="h2">재설정 링크를 확인할 수 없어요.</h1>
+        <p className="mt-3 text-[14px] text-[var(--color-fg-2)]">
+          요청한 브라우저에서 가장 최근 메일의 링크를 열어주세요. 만료됐다면 새 메일을 요청해주세요.
         </p>
-
-        <form action={action} className="mt-7 space-y-3">
-          <input
-            name="password"
-            type="password"
-            autoComplete="new-password"
-            required
-            minLength={6}
-            placeholder="새 비밀번호"
-            aria-label="새 비밀번호"
-            className="w-full rounded-xl border border-[var(--color-hair)] bg-[var(--color-panel)] px-4 py-3 text-[14px] outline-none focus:border-[var(--color-amber)]"
-          />
-          <input
-            name="confirm"
-            type="password"
-            autoComplete="new-password"
-            required
-            minLength={6}
-            placeholder="새 비밀번호 확인"
-            aria-label="새 비밀번호 확인"
-            className="w-full rounded-xl border border-[var(--color-hair)] bg-[var(--color-panel)] px-4 py-3 text-[14px] outline-none focus:border-[var(--color-amber)]"
-          />
-
-          {state.error && <p className="text-[13px] leading-relaxed text-[var(--color-bad)]">{state.error}</p>}
-
-          <button
-            type="submit"
-            disabled={pending}
-            className="btn-primary w-full rounded-xl py-3 text-[14px] font-medium disabled:opacity-60"
-          >
-            {pending ? '저장 중…' : '비밀번호 저장'}
-          </button>
-        </form>
+        <Link href="/forgot-password" className="btn-primary mt-6 block rounded-full py-3 text-[14px]">
+          재설정 메일 다시 받기
+        </Link>
       </div>
     </main>
   );

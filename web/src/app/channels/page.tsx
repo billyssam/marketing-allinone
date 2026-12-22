@@ -27,7 +27,8 @@ export default async function ChannelsPage() {
   }
 
   const supabase = await createClient();
-  const { data: store } = await supabase.from('stores').select('id, name, industry_id').eq('owner_id', user.id).maybeSingle();
+  const { data: store, error: storeError } = await supabase.from('stores').select('id, name, industry_id').eq('owner_id', user.id).maybeSingle();
+  if (storeError) throw new Error('매장 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해주세요.');
   if (!store) redirect('/onboarding');
 
   /**
@@ -39,9 +40,11 @@ export default async function ChannelsPage() {
    */
   const [connsRes, postsRes] = await Promise.all([
     supabase.from('channel_connections').select('channel_id, status, access_token, external_id, expires_at').eq('store_id', store.id),
-    supabase.from('posts').select('channel, published_at').eq('store_id', store.id).not('status', 'in', NOT_LIVE_FILTER).limit(2000),
+    supabase.from('posts').select('channel, published_at', { count: 'exact' }).eq('store_id', store.id).not('status', 'in', NOT_LIVE_FILTER).limit(2000),
   ]);
 
+  if (connsRes.error || !connsRes.data) throw new Error('채널 설정을 확인하지 못했어요. 잠시 뒤 다시 시도해주세요.');
+  const statsComplete = !postsRes.error && !!postsRes.data && postsRes.count === postsRes.data.length;
   const made = new Map<string, number>();
   const posted = new Map<string, number>();
   for (const p of postsRes.data ?? []) {
@@ -66,14 +69,14 @@ export default async function ChannelsPage() {
       name: c.name,
       color: c.color,
       readiness,
-      connected: readiness === 'oauth' || readiness === 'needsKey'
-        ? (c.id === 'facebook' || c.id === 'threads')
-          ? Boolean(conn && socialConnectionUsable(conn))
-          : Boolean(conn?.status === 'connected' && conn?.access_token)
-        : Boolean(conn),
+      selected: Boolean(postCh && (conn || c.id === 'naver_blog')),
+      connected: readiness === 'needsKey'
+        ? Boolean(conn?.status === 'connected' && conn?.access_token)
+        : readiness === 'oauth' && Boolean(conn && socialConnectionUsable(conn)),
       hasKey: Boolean(conn?.access_token),
-      made: postCh ? (made.get(postCh) ?? 0) : 0,
-      posted: postCh ? (posted.get(postCh) ?? 0) : 0,
+      canRenew: c.id === 'google_business' && conn?.status === 'connected' && !!conn.external_id && !!conn.expires_at,
+      made: statsComplete ? (made.get(postCh ?? '') ?? 0) : null,
+      posted: statsComplete ? (posted.get(postCh ?? '') ?? 0) : null,
       writesContent: Boolean(postCh),
     };
   });

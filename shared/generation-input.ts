@@ -4,7 +4,7 @@ import { CONTENT_CHANNELS, type ChannelId } from './channels/registry';
 export const generationInput = z.object({
   storeId: z.string().uuid().optional(),
   channels: z.array(z.string().refine((id) => CONTENT_CHANNELS.includes(id as never)))
-    .max(9).transform((ids) => [...new Set(ids)] as ChannelId[]).optional(),
+    .min(1).max(CONTENT_CHANNELS.length).transform((ids) => [...new Set(ids)] as ChannelId[]).optional(),
   targetLength: z.enum(['short', 'medium', 'long']).optional(),
   angle: z.string().trim().max(2000).optional(),
   photos: z.array(z.object({

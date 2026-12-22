@@ -8,6 +8,7 @@ import { resolvePlaceUrl, placeUrlMessage } from '@/lib/place-url';
 import type { ChannelId } from '@shared/channels/registry';
 import type { StoreOffering } from '@shared/content-engine/types';
 import { CONTENT_CHANNELS, contentChannelsFor } from '@shared/channels/registry';
+import { addDraftSelections, removeDraftSelections } from '@shared/channel-selection';
 import { generationFailure } from '@shared/generation-error';
 import { onboardingInput } from '@shared/store-input';
 import { reserveOnboarding, GenerationReservationError } from '@shared/generation-reservation';
@@ -71,7 +72,7 @@ export async function completeOnboarding(payload: OnboardingPayload): Promise<{ 
       channel_instagram_enabled: selectedChannels.includes('instagram'),
     };
   const write = existing
-    ? supabase.from('stores').update(values).eq('id', existing.id)
+    ? supabase.from('stores').update(values).eq('id', existing.id).eq('owner_id', user.id).is('onboarded_at', null)
     : supabase.from('stores').insert(values);
   const { data: store, error } = await write
     .select('id')
@@ -79,13 +80,24 @@ export async function completeOnboarding(payload: OnboardingPayload): Promise<{ 
 
   if (error || !store) return { ok: false, error: '매장 저장에 실패했습니다' };
 
-  const { error: channelsError } = await supabase.from('channel_connections').upsert(
-    selectedChannels.map((c) => ({ store_id: store.id, channel_id: c, status: 'pending' })),
-    { onConflict: 'store_id,channel_id' },
-  );
-  if (channelsError) return { ok: false, error: '초안 채널을 저장하지 못했어요. 입력은 유지되니 다시 시도해주세요.' };
-  const { error: completionError } = await supabase.from('stores').update({ onboarded_at: new Date().toISOString() }).eq('id', store.id);
-  if (completionError) return { ok: false, error: '매장 설정을 마무리하지 못했어요. 다시 시도해주세요.' };
+  // A retry after a partial setup can carry a different selection. Reconcile only draft-only rows.
+  if (existing) {
+    const { data, error: previousError } = await supabase.from('channel_connections').select('channel_id')
+      .eq('store_id', store.id).eq('status', 'pending')
+      .is('access_token', null).is('refresh_token', null).is('external_id', null);
+    if (previousError || !data) return { ok: false, error: '기존 채널을 확인하지 못했어요. 다시 시도해주세요.' };
+    const stale = CONTENT_CHANNELS.filter(id => !selectedChannels.includes(id) && data.some(row => row.channel_id === id));
+    if (stale.length && !await removeDraftSelections(supabase, store.id, stale)) {
+      return { ok: false, error: '선택을 변경하지 못했어요. 채널을 다시 확인해주세요.' };
+    }
+  }
+  if (!await addDraftSelections(supabase, store.id, selectedChannels)) {
+    return { ok: false, error: '초안 채널을 저장하지 못했어요. 입력은 유지되니 다시 시도해주세요.' };
+  }
+  const { data: completed, error: completionError } = await supabase.from('stores')
+    .update({ onboarded_at: new Date().toISOString() }).eq('id', store.id).eq('owner_id', user.id)
+    .is('onboarded_at', null).select('id').single();
+  if (completionError || completed?.id !== store.id) return { ok: false, error: '매장 설정을 마무리하지 못했어요. 다시 시도해주세요.' };
 
   // 웰컴 드래프트 — 응답 보낸 뒤 백그라운드에서 첫 초안 생성.
   // 신규 사장님이 다음날 아침 크론까지 기다리지 않고 대시보드에서 바로 첫 결과물을 봄.

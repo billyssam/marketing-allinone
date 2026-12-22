@@ -61,3 +61,29 @@ export function validVapidKeyPair(publicValue: unknown, privateValue: unknown): 
     return timingSafeEqual(ecdh.getPublicKey(), pub);
   } catch { return false; }
 }
+
+/** Inputs come from parsePushSubscription. An endpoint can be reused with different device keys. */
+export function samePushSubscription(a: PushSubscriptionRecord, b: PushSubscriptionRecord) {
+  return a.endpoint === b.endpoint && a.keys.auth === b.keys.auth && a.keys.p256dh === b.keys.p256dh;
+}
+
+export function matchesPushPublicKey(applicationKey: unknown, configured: unknown) {
+  const actual = keyBytes(applicationKey, 65);
+  const expected = keyBytes(configured, 65);
+  return Boolean(actual && expected && actual[0] === 4 && timingSafeEqual(actual, expected));
+}
+
+/** A successful HTTP response is not a storage receipt. Require a fresh read of the complete owner list. */
+export function verifiedPushList(
+  user: { id: string; user_metadata?: { push_subs?: unknown } } | null | undefined,
+  ownerId: string,
+  expected: PushSubscriptionRecord[],
+) {
+  if (!ownerId || user?.id !== ownerId) return false;
+  const raw = user.user_metadata?.push_subs;
+  if (!Array.isArray(raw) || raw.length !== expected.length ||
+      new Set(expected.map((s) => s.endpoint)).size !== expected.length) return false;
+  const saved = selectPushSubscriptions(raw);
+  return !saved.rejected && saved.subscriptions.length === expected.length &&
+    expected.every((sub) => saved.subscriptions.some((candidate) => samePushSubscription(sub, candidate)));
+}

@@ -13,7 +13,7 @@ import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
 import { contentChannelsFor } from '../../shared/channels/registry';
 import { checkPosts, criticalOf } from '../../shared/content-engine/quality';
-import { authConfigurationProblems } from '../../shared/auth-health';
+import { authConfigurationProblems, matchesRecoveryCallback } from '../../shared/auth-health';
 import { storeLabel } from './mask';
 import { GoogleContentClient, DEFAULT_TEXT_MODEL, DEFAULT_SHORT_FORM_MODEL } from '../../shared/content-engine/google-client';
 
@@ -73,10 +73,8 @@ async function checkAuth() {
       options: { redirectTo: `${APP}/auth/callback?next=/reset-password` },
     });
     const link = data?.properties?.action_link ?? '';
-    const target = link ? new URL(link).searchParams.get('redirect_to') : null;
-    const ok = !!target && new URL(target).origin === new URL(APP).origin;
-    if (ok) add('ok', '초대 링크', '리다이렉트 허용목록 정상 — 링크 한 번으로 입장');
-    else add('block', '초대 링크', `허용목록에 운영 주소 없음 → ${target ? decodeURIComponent(target) : '(없음)'}`);
+    if (matchesRecoveryCallback(link, APP)) add('ok', '복구 링크', '운영 주소·콜백 경로·최종 목적지 일치');
+    else add('block', '복구 링크', '운영 주소·콜백 경로·최종 목적지를 확인하지 못했습니다. 허용목록을 확인해주세요.');
   } finally {
     await supabase.auth.admin.deleteUser(created.user.id);
   }

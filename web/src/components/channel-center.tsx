@@ -22,11 +22,13 @@ export interface ChannelRow {
   name: string;
   color: string;
   readiness: Readiness;
+  selected: boolean;
   connected: boolean;
   /** 키가 실제로 저장돼 있는가 — "연결됨"과 다르다(연결만 켜고 키가 없을 수 있다) */
   hasKey: boolean;
-  made: number;
-  posted: number;
+  canRenew: boolean;
+  made: number | null;
+  posted: number | null;
   /** 이 채널로 글이 만들어지는가 — 아니면 실적 칸을 비운다(0으로 속이지 않게) */
   writesContent: boolean;
 }
@@ -69,20 +71,26 @@ export function ChannelCenter({
   function onToggle(id: ChannelId, next: boolean) {
     if (busy !== null || saving) return;
     setActionError('');
+    setActionMessage('');
     setBusy(id);
-    setList((prev) => prev.map((r) => (r.id === id ? { ...r, connected: next } : r))); // 낙관적
     start(async () => {
       try {
         const res = await toggleChannel(id, next);
-        if (res.error) throw new Error(res.error);
+        if (!res.ok) {
+          setActionError(res.error ?? '채널 상태를 확인해주세요.');
+          router.refresh();
+          return;
+        }
+        setList((prev) => prev.map(r => r.id === id ? { ...r, selected: next } : r));
+        setActionMessage(next ? '초안 채널을 추가했어요.' : '초안 채널 선택을 해제했어요.');
       } catch {
-        setList((prev) => prev.map((r) => (r.id === id ? { ...r, connected: !next } : r)));
-        setActionError('채널 선택을 저장하지 못했어요. 다시 시도해주세요.');
+        setActionError('저장 결과를 확인하지 못했어요. 채널 상태를 다시 확인해주세요.');
+        router.refresh();
       } finally { setBusy(null); }
     });
   }
 
-  const readyCount = grouped.ready.length;
+  const readyCount = list.filter(row => row.writesContent && row.selected).length;
   const oauthCount = grouped.oauth.length;
 
   function onManage(id: ChannelId, operation: 'verify' | 'refresh' | 'disconnect') {
@@ -91,7 +99,7 @@ export function ChannelCenter({
     start(async () => {
       try {
         const result = await manageSocialConnection(id, operation);
-        if (result.error) setActionError(result.error);
+        if (result.error) { setActionError(result.error); router.refresh(); }
         else { setActionMessage(result.message ?? '연결 상태를 확인했어요.'); router.refresh(); }
       } catch { setActionError('연결 작업을 완료하지 못했어요. 다시 시도해주세요.'); }
       finally { setBusy(null); }
@@ -102,9 +110,10 @@ export function ChannelCenter({
    * 연결 결과 안내. 주소창 문구는 **고객이 읽는 말**로만 옮긴다 —
    * `not_ready` 를 "App ID 가 없습니다"로 풀면 고객이 할 수 있는 게 없는 정보가 된다.
    */
+  const [query, setQuery] = useState('');
+  useEffect(() => { setQuery(window.location.search); }, [rows]);
   const notice = useMemo(() => {
-    if (typeof window === 'undefined') return null;
-    const q = new URLSearchParams(window.location.search);
+    const q = new URLSearchParams(query);
     const connected = q.get('connected');
     if (connected) {
       const row = rows.find((r) => r.id === connected);
@@ -117,7 +126,7 @@ export function ChannelCenter({
     if (err === 'not_ready') return { tone: 'info' as const, msg: '아직 준비 중인 채널이에요. 열리면 알려드릴게요.' };
     if (err) return { tone: 'info' as const, msg: '연결하지 못했어요. 잠시 뒤 다시 시도해 주세요.' };
     return null;
-  }, [rows]);
+  }, [rows, query]);
 
   return (
     <div className="min-h-screen">
@@ -126,7 +135,7 @@ export function ChannelCenter({
       <main className="mx-auto max-w-3xl px-5 py-8 sm:px-6">
         {/* 연결하고 돌아왔는데 화면이 그대로면 됐는지 안 됐는지 모른다.
             실패해도 우리 사정(App ID·심사·에러 원문)은 말하지 않는다 — 원인은 서버에 남는다. */}
-        {notice && (
+        {notice && !actionError && !actionMessage && (
           <div
             className={`mb-5 flex items-center gap-2.5 rounded-[var(--radius)] border px-4 py-3 ${
               notice.tone === 'ok'
@@ -145,9 +154,9 @@ export function ChannelCenter({
         <div className="eyebrow">채널</div>
         <h1 className="h1 mt-2">어디에 올릴지 정해요</h1>
         <p className="mt-2 text-[14px] leading-relaxed text-[var(--color-fg-2)]">
-          {bizLabel}에 맞춰 골라뒀어요.
-          {oauthCount > 0 && <> <b className="text-[var(--color-fg)]">{oauthCount}곳</b>은 계정 연결을 지원하고,</>}
-          {' '}<b className="text-[var(--color-fg)]">{readyCount}곳</b>은 지금 바로 쓰실 수 있어요.
+          {bizLabel} 추천 채널을 표시했어요. 현재 <b className="text-[var(--color-fg)]">{readyCount}곳</b>의 초안을 준비해요.
+          {oauthCount > 0 && <> 저장된 정보 기준으로 계정 연결을 지원하는 {oauthCount}곳 중 {grouped.oauth.filter(r => r.connected).length}곳이 연결됐어요.</>}
+          {' '}게시 전 내용을 확인하고 각 채널에 직접 올려주세요.
         </p>
 
         {saving && <p role="status" className="mt-4 text-[13px] text-[var(--color-fg-2)]">채널 선택을 저장하고 있어요. 완료될 때까지 잠시 기다려주세요.</p>}
@@ -218,8 +227,10 @@ export function ChannelCenter({
         <KeySheet
           channelId={openKey}
           onClose={() => setOpenKey(null)}
-          onSaved={() => {
-            setList((prev) => prev.map((r) => (r.id === openKey ? { ...r, hasKey: true, connected: true } : r)));
+          onSaved={(verified) => {
+            setList((prev) => prev.map((r) => (r.id === openKey ? { ...r, hasKey: true, connected: verified } : r)));
+            setActionMessage(verified ? '연결을 확인하고 저장했어요.' : '정보를 저장했어요. 연결 확인은 아직 끝나지 않았어요.');
+            setActionError('');
             setOpenKey(null);
           }}
         />
@@ -260,12 +271,12 @@ function ChannelLine({
           ) : row.readiness === 'oauth' ? (
             row.connected
               ? <span className="text-[var(--color-good)]">계정 연결됨 · 게시는 직접 확인해주세요</span>
-              : OAUTH_CHANNELS.find((o) => o.id === row.id)?.unlocks
+              : row.hasKey ? (row.canRenew ? '갱신 또는 다시 연결이 필요해요.' : '다시 연결이 필요해요.') : OAUTH_CHANNELS.find((o) => o.id === row.id)?.unlocks
           ) : row.readiness === 'needsKey' ? (
-            row.hasKey ? '키가 등록돼 있어요' : KEY_CHANNELS.find((k) => k.id === row.id)?.unlocks
+            row.hasKey ? (row.connected ? '연결 확인됨' : '정보 저장됨 · 연결 확인 대기') : KEY_CHANNELS.find((k) => k.id === row.id)?.unlocks
           ) : row.writesContent ? (
             <span className="mono">
-              만든 글 {row.made} · 올림 {row.posted}
+              {row.made === null ? '실적 조회 실패' : `만든 글 ${row.made} · 게시 기록 ${row.posted}`}
             </span>
           ) : (
             '여기엔 글을 만들지 않아요'
@@ -274,19 +285,25 @@ function ChannelLine({
       </div>
 
       <div className="max-w-[55%] shrink-0">
-        {row.readiness === 'oauth' ? (
+        {row.readiness === 'oauth' || (row.readiness === 'ready' && row.hasKey && OAUTH_CHANNELS.some(c => c.id === row.id)) ? (
           <div className="flex flex-wrap justify-end gap-2">
-          <a
+          {row.readiness === 'oauth' && <a
             href={`/api/connect/${row.id}`}
             className="btn-primary rounded-full px-4 py-1.5 text-[12.5px] font-medium"
           >
-            {row.connected ? '다시 연결' : '연결하기'}
-          </a>
+            {row.hasKey ? '다시 연결' : '연결하기'}
+          </a>}
+          {row.readiness === 'oauth' && row.id === 'google_business' && row.canRenew && row.hasKey &&
+            <button type="button" disabled={busy} onClick={() => onManage(row.id, 'refresh')} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">연결 갱신</button>}
           {row.connected && (row.id === 'facebook' || row.id === 'threads') && <>
             <button type="button" disabled={busy} onClick={() => onManage(row.id, 'verify')} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">연결 확인</button>
             {row.id === 'threads' && <button type="button" disabled={busy} onClick={() => onManage(row.id, 'refresh')} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">연결 갱신</button>}
           </>}
-          {row.hasKey && (row.id === 'facebook' || row.id === 'threads') && <button type="button" disabled={busy} onClick={() => onManage(row.id, 'disconnect')} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">연결 해제</button>}
+          {row.hasKey ? <button type="button" disabled={busy} onClick={() => onManage(row.id, 'disconnect')} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">연결 해제</button>
+            : <button type="button" disabled={busy} role="switch" aria-checked={row.selected} aria-label={`${row.name} 초안`}
+                onClick={() => onToggle(row.id, !row.selected)} className="rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">
+                {row.selected ? '초안 끄기' : '초안 켜기'}
+              </button>}
           </div>
         ) : row.readiness === 'needsKey' ? (
           <button
@@ -304,24 +321,23 @@ function ChannelLine({
           <button
             type="button"
             role="switch"
-            aria-checked={row.connected}
-            aria-label={`${row.name} ${row.connected ? '끄기' : '켜기'}`}
+            aria-checked={row.selected}
+            aria-label={`${row.name} ${row.selected ? '끄기' : '켜기'}`}
             disabled={busy}
-            onClick={() => onToggle(row.id, !row.connected)}
+            onClick={() => onToggle(row.id, !row.selected)}
             className={`h-6 w-11 rounded-full border transition disabled:opacity-50 ${
-              row.connected
+              row.selected
                 ? 'border-[var(--color-good)] bg-[var(--color-good)]/25'
                 : 'border-[var(--color-hair-strong)] bg-transparent'
             }`}
           >
             <span
               className={`block h-4 w-4 rounded-full transition ${
-                row.connected ? 'translate-x-[22px] bg-[var(--color-good)]' : 'translate-x-[3px] bg-[var(--color-fg-4)]'
+                row.selected ? 'translate-x-[22px] bg-[var(--color-good)]' : 'translate-x-[3px] bg-[var(--color-fg-4)]'
               }`}
             />
           </button>
         )}
-        {row.readiness !== 'oauth' && row.hasKey && (row.id === 'facebook' || row.id === 'threads') && <button type="button" disabled={busy} onClick={() => onManage(row.id, 'disconnect')} className="ml-2 rounded-full border px-3 py-1 text-[12px] disabled:opacity-50">계정 연결 해제</button>}
       </div>
     </div>
   );
@@ -333,7 +349,7 @@ function KeySheet({
 }: {
   channelId: ChannelId;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (verified: boolean) => void;
 }) {
   const spec = KEY_CHANNELS.find((k) => k.id === channelId);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -346,13 +362,13 @@ function KeySheet({
   async function save() {
     setSaving(true);
     setErr('');
-    const res = await saveChannelKey(channelId, values).catch((e: Error) => ({ ok: false, error: e.message }));
+    const res = await saveChannelKey(channelId, values).catch(() => ({ ok: false, verified: false, error: '저장 결과를 확인하지 못했어요.' }));
     setSaving(false);
     if (!res.ok) {
       setErr(res.error ?? '저장하지 못했어요');
       return;
     }
-    onSaved();
+    onSaved(res.verified === true);
   }
 
   return (
@@ -397,8 +413,8 @@ function KeySheet({
         </div>
 
         <p className="mt-3 text-[12px] leading-relaxed text-[var(--color-fg-3)]">
-          비밀번호가 아니라 <b className="text-[var(--color-fg-2)]">사장님이 발급하신 키</b>예요.
-          언제든 발급처에서 없앨 수 있고, 저희는 이 키로 매출을 읽는 것 말고는 하지 않습니다.
+          {canVerifyKey(channelId) ? '발급받은 키로 매출과 주문을 확인해요. 발급처에서 언제든 해제할 수 있어요.'
+            : '채널 정보만 저장해요. 발신 프로필과 템플릿 승인을 별도로 확인해야 해요.'}
         </p>
 
         {err && <p className="mt-3 text-[13px] text-[var(--color-bad)]">{err}</p>}

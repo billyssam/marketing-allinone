@@ -1,7 +1,10 @@
 import type { DraftContent } from '../channels/adapter';
 import type { ChannelId } from '../channels/registry';
 import { createGeminiClient, type GeminiClientConfig } from './gemini-client';
-import { formatForChannel, formatForChannels, type MasterImage } from './channel-formatter';
+import { formatForChannels, instagramCaption, type MasterImage } from './channel-formatter';
+import { resolveOfferings } from './offerings';
+import { PRICE_NOTE, priceIssues } from './price-check';
+import type { QualityIssue } from './quality';
 import { nativizeShortForm } from './channel-native';
 import type { DraftInput, DraftOutput } from './types';
 
@@ -11,6 +14,7 @@ import type { DraftInput, DraftOutput } from './types';
  * "한 번 만들고 전 채널로 뿌린다"의 실제 구현.
  */
 export interface ChannelDraftBundle {
+  factIssues?: QualityIssue[];
   master: DraftOutput;
   perChannel: Record<string, DraftContent>;
   channels: ChannelId[];
@@ -46,14 +50,15 @@ export async function generateChannelDrafts(
     if (!base || !ver) continue;
     perChannel[ch] = {
       ...base,
-      bodyPlain: ch === 'instagram' && ver.tags?.length
-        ? `${ver.bodyPlain}\n\n${ver.tags.map((t) => `#${t.replace(/\s+/g, '')}`).join(' ')}`
-        : ver.bodyPlain,
-      tags: ver.tags?.length ? ver.tags.slice(0, 30) : base.tags,
+      ...(ch === 'instagram'
+        ? instagramCaption(ver.bodyPlain, ver.tags?.length ? ver.tags : master.tags)
+        : { bodyPlain: ver.bodyPlain }),
       meta: { ...base.meta, native: true },
     };
   }
-  return { master, perChannel, channels, degraded: gemini.usedFallback(), salvaged: gemini.salvagedAs() };
+  const factIssues = priceIssues(perChannel, resolveOfferings(input.store.brandTone, input.place));
+  if (factIssues.length) master.qualityNotes = [...(master.qualityNotes ?? []), PRICE_NOTE];
+  return { master, perChannel, channels, factIssues, degraded: gemini.usedFallback(), salvaged: gemini.salvagedAs() };
 }
 
 /** 이미 생성된 마스터가 있을 때(재발행·수정) — Gemini 호출 없이 재포맷만 */

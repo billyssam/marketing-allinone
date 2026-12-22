@@ -6,6 +6,59 @@ import { OAUTH_CONFIG, buildAuthUrl } from '../../shared/channels/oauth-config.j
 import { exchangeSocialCode, facebookPages, verifyFacebookPage, threadsIdentity, refreshThreadsToken, socialConnectionUsable } from '../../shared/channels/social-oauth.js';
 import { sealFacebookSelection, openFacebookSelection, facebookSelectionHtml } from '../../shared/channels/facebook-selection.js';
 import { readinessOf } from '../../shared/channels/readiness.js';
+import { refreshGoogleBusinessToken, ReconnectRequired } from '../../shared/channels/social-oauth.js';
+import { readFileSync } from 'node:fs';
+import { sameOriginRequest } from '../../shared/request-origin.js';
+
+test('Facebook form preserves same-origin Origin while rejecting other origins', () => {
+  const route = readFileSync(new URL('../../web/src/app/api/connect/facebook/select/route.ts', import.meta.url), 'utf8');
+  assert.match(route.slice(route.indexOf('function GET')), /'Referrer-Policy': 'same-origin'/);
+  assert.match(route, /if \(!sameOriginRequest\(req\)\) return back\(req, 'error=connect_failed'\)/);
+  const form = (origin: string) => new Request('http://localhost:3105/api/connect/facebook/select', {
+    method: 'POST', headers: { host: '127.0.0.1:3105', origin },
+  });
+  assert.equal(sameOriginRequest(form('http://127.0.0.1:3105')), true);
+  for (const origin of ['https://outside.invalid', 'http://localhost:3105', 'null']) {
+    assert.equal(sameOriginRequest(form(origin)), false);
+  }
+});
+
+const googleArgs = { clientId: 'mock-app', secret: 'fake-secret', refreshToken: 'mock-refresh', externalId: 'locations/12' };
+function googleMock(result: Response, location = 'locations/12'): typeof fetch {
+  return async (input, init) => {
+    const url = String(input);
+    assert.equal(init?.redirect, 'error');
+    if (url === 'https://oauth2.googleapis.com/token') {
+      assert.equal(init?.method, 'POST');
+      const form = init.body as URLSearchParams;
+      assert.equal(form.get('refresh_token'), 'mock-refresh');
+      assert.equal(form.get('grant_type'), 'refresh_token');
+      assert.equal(form.has('scope'), false);
+      return result;
+    }
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer mock-new');
+    if (url === 'https://mybusinessaccountmanagement.googleapis.com/v1/accounts') return Response.json({ accounts: [{ name: 'accounts/1' }] });
+    assert.equal(url, 'https://mybusinessbusinessinformation.googleapis.com/v1/accounts/1/locations?readMask=name&pageSize=100');
+    return Response.json({ locations: [{ name: location }] });
+  };
+}
+test('Google renewal requires same location, retains or rotates refresh token without extra permissions', async () => {
+  const valid = { access_token: 'mock-new', expires_in: 3600 };
+  for (const refresh_token of [undefined, 'rotated']) {
+    const token = await refreshGoogleBusinessToken(googleArgs, googleMock(Response.json({ ...valid, refresh_token })));
+    assert.equal(token.refreshToken, refresh_token ?? googleArgs.refreshToken);
+    assert.equal(token.accessToken, 'mock-new');
+  }
+  await assert.rejects(refreshGoogleBusinessToken(googleArgs, googleMock(Response.json(valid), 'locations/13')), ReconnectRequired);
+  await assert.rejects(refreshGoogleBusinessToken(googleArgs, googleMock(Response.json({ ...valid, scope: 'openid' }))), ReconnectRequired);
+});
+test('Rejected user grants require reconnection, transient provider and app errors do not', async () => {
+  const page = { id: '1', name: 'mock', accessToken: 'fake-token' };
+  await assert.rejects(verifyFacebookPage(page, provider(401).fetcher), ReconnectRequired);
+  await assert.rejects(verifyFacebookPage(page, provider(503).fetcher), error => !(error instanceof ReconnectRequired));
+  await assert.rejects(refreshGoogleBusinessToken(googleArgs, googleMock(Response.json({ error: 'invalid_grant' }, { status: 400 }))), ReconnectRequired);
+  await assert.rejects(refreshGoogleBusinessToken(googleArgs, googleMock(Response.json({ error: 'invalid_client' }, { status: 401 }))), error => !(error instanceof ReconnectRequired));
+});
 
 function provider(...values: unknown[]) {
   const calls: { url: URL; init: RequestInit }[] = [];

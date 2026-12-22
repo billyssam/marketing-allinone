@@ -34,7 +34,21 @@ export interface PushResult {
   sent: number;
   gone: number;
   failed: number;
+  alreadyAccepted?: number;
+  /** Subsets of failed. Never count a pending or ambiguous delivery as accepted. */
+  pending?: number;
+  ambiguous?: number;
 }
+
+export class UnconfirmedPush extends Error {
+  constructor(public outcome: 'pending' | 'ambiguous') {
+    super(outcome === 'pending' ? '처리 중인 알림이 있습니다.' : '푸시 접수 여부 확인이 필요합니다.');
+  }
+}
+
+export const ALREADY_ACCEPTED = Symbol('already accepted by push service');
+export const sendWebPush = (sub: PushSub, body: string) =>
+  webpush.sendNotification(sub as webpush.PushSubscription, body, { timeout: 10_000 });
 
 /**
  * 매장 주인의 모든 기기로 보낸다.
@@ -44,11 +58,12 @@ export async function pushToOwner(
   supabase: SupabaseClient,
   ownerId: string,
   payload: PushPayload,
-  send: (sub: PushSub, body: string) => Promise<unknown> = (sub, body) => webpush.sendNotification(sub as webpush.PushSubscription, body, { timeout: 10_000 }),
+  send: (sub: PushSub, body: string) => Promise<unknown> = sendWebPush,
 ): Promise<PushResult> {
   const out: PushResult = { sent: 0, gone: 0, failed: 0 };
+  if (!ownerId?.trim()) throw new Error('알림 소유자 확인 실패');
   const { data: userRes, error: readError } = await supabase.auth.admin.getUserById(ownerId);
-  if (readError || !userRes?.user) throw new Error('알림 구독 조회 실패');
+  if (readError || userRes?.user?.id !== ownerId) throw new Error('알림 구독 조회 실패');
   const meta = userRes?.user?.user_metadata ?? {};
   const selection = selectPushSubscriptions(meta.push_subs);
   const subs = selection.subscriptions;
@@ -56,15 +71,21 @@ export async function pushToOwner(
   if (!subs.length) return out;
 
   const body = JSON.stringify(payload);
-  const expired = new Set<string>();
+  const expired = new Map<string, PushSub['keys']>();
   for (const sub of subs) {
     try {
-      await send(sub, body);
-      out.sent++;
+      if (await send(sub, body) === ALREADY_ACCEPTED) {
+        out.alreadyAccepted = (out.alreadyAccepted ?? 0) + 1;
+      } else out.sent++;
     } catch (e) {
-      const status = (e as { statusCode?: number }).statusCode;
+      if (e instanceof UnconfirmedPush) {
+        out[e.outcome] = (out[e.outcome] ?? 0) + 1;
+        out.failed++;
+        continue;
+      }
+      const status = (e as { statusCode?: number } | null)?.statusCode;
       if (status === 404 || status === 410) {
-        expired.add(sub.endpoint);
+        expired.set(sub.endpoint, sub.keys);
         out.gone++;
       } else {
         out.failed++;
@@ -75,13 +96,20 @@ export async function pushToOwner(
     // 한 기기씩 옛 배열로 저장하면 앞서 지운 만료 기기가 되살아난다.
     // 발송 중 새로 등록한 기기도 보존하기 위해 최신 metadata를 읽고 한 번에 정리한다.
     const { data: current, error } = await supabase.auth.admin.getUserById(ownerId);
-    if (error || !current?.user) throw new Error('만료 구독 조회 실패');
+    if (error || current?.user?.id !== ownerId) throw new Error('만료 구독 조회 실패');
     const latestMeta = current.user.user_metadata ?? {};
-    const latestSubs = selectPushSubscriptions(latestMeta.push_subs, expired).subscriptions;
-    const { error: updateError } = await supabase.auth.admin.updateUserById(ownerId, {
+    // A user can re-subscribe while the push is in flight with the same endpoint and fresh keys.
+    const latest = selectPushSubscriptions(latestMeta.push_subs);
+    if (latest.rejected) throw new Error('만료 구독 정리 전 최신 기기 목록 확인 실패');
+    const latestSubs = latest.subscriptions.filter(({ endpoint, keys }) => {
+      const stale = expired.get(endpoint);
+      return !stale || stale.auth !== keys.auth || stale.p256dh !== keys.p256dh;
+    });
+    if (latestSubs.length === latest.subscriptions.length) return out;
+    const { data: updated, error: updateError } = await supabase.auth.admin.updateUserById(ownerId, {
       user_metadata: { ...latestMeta, push_subs: latestSubs },
     });
-    if (updateError) throw new Error('만료 구독 정리 실패');
+    if (updateError || updated?.user?.id !== ownerId) throw new Error('만료 구독 정리 실패');
   }
   return out;
 }

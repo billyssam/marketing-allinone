@@ -37,20 +37,30 @@ export async function updateSession(request: NextRequest) {
   const path = request.nextUrl.pathname;
   const isProtected = PROTECTED_ROUTES.some((p) => path.startsWith(p));
   const isAuthPage = path.startsWith('/login') || path.startsWith('/signup');
+  const showAuthNotice = request.nextUrl.searchParams.get('notice') === 'reset-sent'
+    || request.nextUrl.searchParams.has('error');
+
+  function redirectWithSession(url: URL) {
+    const result = NextResponse.redirect(url);
+    // 갱신되거나 만료된 쿠키는 중간 리다이렉트에서도 브라우저에 반영한다.
+    for (const cookie of response.cookies.getAll()) result.cookies.set(cookie);
+    result.headers.set('Cache-Control', 'private, no-store');
+    return result;
+  }
 
   if (isProtected && !user) {
     const redirect = request.nextUrl.clone();
     redirect.pathname = '/login';
     redirect.search = '';
     redirect.searchParams.set('next', path + request.nextUrl.search);
-    return NextResponse.redirect(redirect);
+    return redirectWithSession(redirect);
   }
-  if (isAuthPage && user) {
+  if (isAuthPage && user && !showAuthNotice) {
     const redirect = request.nextUrl.clone();
     const next = new URL(safeAuthRedirect(request.nextUrl.searchParams.get('next')), request.url);
     redirect.pathname = next.pathname;
     redirect.search = next.search;
-    return NextResponse.redirect(redirect);
+    return redirectWithSession(redirect);
   }
 
   return response;

@@ -1,7 +1,11 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { CHANNELS, type ChannelId } from '@shared/channels/registry';
+import { composerChannels, type ComposerTarget } from '@shared/draft-receipt';
+import { submitManualDraft } from '@/lib/manual-generation';
 
 const LENGTHS: { v: 'short' | 'medium' | 'long'; l: string }[] = [
   { v: 'short', l: '짧게' },
@@ -9,9 +13,10 @@ const LENGTHS: { v: 'short' | 'medium' | 'long'; l: string }[] = [
   { v: 'long', l: '길게' },
 ];
 
-const TARGETS: { v: 'blog' | 'blog_insta'; l: string }[] = [
+const TARGETS: { v: ComposerTarget; l: string }[] = [
   { v: 'blog', l: '블로그' },
   { v: 'blog_insta', l: '블로그 + 인스타' },
+  { v: 'configured', l: '설정한 초안 채널 전체' },
 ];
 
 export interface ComposerAngle {
@@ -33,9 +38,13 @@ const TOPIC_EXAMPLE: Record<string, string> = {
 
 /** 오늘 글 컴포저 — 각도·주제·길이·채널 선택 → /api/generate → posts 저장 → 새로고침 */
 export function GenerateButton({
+  storeId,
+  configuredChannels,
   angles = [],
   offeringWord = '메뉴',
 }: {
+  storeId: string;
+  configuredChannels: ChannelId[];
   angles?: ComposerAngle[];
   /** 업종별 판매 항목 명사(메뉴/상품/시술/프로그램) — 예시 문구를 맞춘다 */
   offeringWord?: string;
@@ -45,57 +54,33 @@ export function GenerateButton({
   const [angle, setAngle] = useState('');
   const [pickedAngle, setPickedAngle] = useState<string>(''); // 선택된 각도 key
   const [length, setLength] = useState<'short' | 'medium' | 'long'>('medium');
-  const [target, setTarget] = useState<'blog' | 'blog_insta'>('blog');
+  const [target, setTarget] = useState<ComposerTarget>('blog');
+  const channels = composerChannels(target, configuredChannels);
+  const busy = useRef(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState('');
 
   async function generate() {
+    if (busy.current || !channels.length) return;
+    busy.current = true;
     setLoading(true);
     setError(null);
+    setSaved('');
     try {
       // 직접 입력한 주제 우선 → 없으면 선택한 각도 지시문 → 없으면 자동(매장 정보 기반)
       const picked = angles.find((a) => a.key === pickedAngle);
       const angleValue = angle.trim() || picked?.directive || undefined;
-      const res = await fetch('/api/generate', {
-        method: 'POST',
-        signal: AbortSignal.timeout(70000),
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          angle: angleValue,
-          targetLength: length,
-          channels: target === 'blog_insta' ? ['naver_blog', 'instagram'] : ['naver_blog'],
-        }),
-      });
-      if (!res.ok) {
-        // 서버가 보낸 한국어 안내(일일 상한 등)를 우선 표시 — 고정 문구로 덮지 않는다
-        let serverMsg: string | null = null;
-        try {
-          const data = await res.json();
-          if (data?.error) serverMsg = data.error;
-        } catch {
-          /* 비-JSON 에러 바디 */
-        }
-        if (res.status === 429) {
-          throw new Error(serverMsg ?? '지금 초안 생성 요청이 많아요. 잠시 후 다시 시도해주세요.');
-        }
-        if (res.status === 503) {
-          throw new Error(serverMsg ?? '초안 생성 연결을 확인하고 있어요. 잠시 후 다시 시도해주세요.');
-        }
-        throw new Error(serverMsg ?? '생성에 실패했어요. 잠시 후 다시 시도해주세요.');
-      }
-      const result = await res.json();
-      if (result.reviewRequired) {
-        setError('초안은 저장됐어요. 초안 목록에서 내용을 검토하고 수정한 뒤 게시해주세요.');
-        router.refresh();
-        return;
-      }
+      const result = await submitManualDraft({ storeId, channels, angle: angleValue, targetLength: length });
+      if (result.saved === undefined) { setError(result.error); return; }
+      setSaved(result.saved);
       setOpen(false);
       setAngle('');
       setPickedAngle('');
+      setTarget('blog');
       router.refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busy.current = false;
       setLoading(false);
     }
   }
@@ -104,16 +89,20 @@ export function GenerateButton({
     <div className="relative">
       <button
         type="button"
-        onClick={() => { setOpen((o) => !o); setError(null); }}
+        disabled={loading}
+        onClick={() => { setOpen((o) => !o); setError(null); setSaved(''); }}
         className="btn-primary rounded-full px-5 py-2.5 text-[13px] font-medium"
       >
         오늘 글 생성
       </button>
+      {saved && <p role="status" className="mt-1 max-w-[48vw] text-xs text-[var(--color-fg-2)]">
+        {saved} <Link href="/posts" className="underline">목록 보기</Link>
+      </p>}
 
       {open && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => !loading && setOpen(false)} />
-          <div className="panel absolute right-0 z-50 mt-2 w-[288px] rounded-[var(--radius-lg)] p-4 shadow-2xl">
+          <fieldset disabled={loading} aria-busy={loading} aria-label="오늘 글 생성 설정" className="panel fixed left-1/2 top-1/2 z-50 max-h-[80dvh] w-[min(288px,90vw)] min-w-0 -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[var(--radius-lg)] p-4 shadow-2xl sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:translate-x-0 sm:translate-y-0">
             <div className="eyebrow">오늘 뭘 알릴까요?</div>
 
             {/* 각도 칩 — 업종별 오늘의 방향을 탭 한 번으로(직접 입력도 가능) */}
@@ -138,8 +127,15 @@ export function GenerateButton({
 
             <input
               value={angle}
+              maxLength={2000}
+              aria-label="직접 주제 쓰기"
               onChange={(e) => setAngle(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !loading) generate(); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.repeat && !loading) {
+                  e.preventDefault();
+                  void generate();
+                }
+              }}
               placeholder={`직접 주제 쓰기 (예: ${TOPIC_EXAMPLE[offeringWord] ?? TOPIC_EXAMPLE['메뉴']})`}
               className="mt-2 w-full rounded-xl border border-[var(--color-hair)] bg-[var(--color-panel)] px-3.5 py-2.5 text-[13.5px] outline-none focus:border-[var(--color-amber)]"
             />
@@ -160,33 +156,43 @@ export function GenerateButton({
               ))}
             </div>
 
-            <div className="mt-2 flex gap-1.5">
+            <div className="mt-2 grid grid-cols-2 gap-1.5">
               {TARGETS.map((o) => (
                 <button
                   key={o.v}
                   type="button"
+                  aria-pressed={target === o.v}
+                  disabled={o.v === 'configured' && !configuredChannels.length}
                   onClick={() => setTarget(o.v)}
-                  className={`flex-1 rounded-lg py-2 text-[12px] font-medium transition ${target === o.v ? 'bg-[var(--color-fg)] text-[var(--color-bg)]' : 'border border-[var(--color-hair)] text-[var(--color-fg-2)] hover:text-[var(--color-fg)]'}`}
+                  className={`rounded-lg py-2 text-[12px] font-medium transition disabled:opacity-50 ${o.v === 'configured' ? 'col-span-2' : ''} ${target === o.v ? 'bg-[var(--color-fg)] text-[var(--color-bg)]' : 'border border-[var(--color-hair)] text-[var(--color-fg-2)] hover:text-[var(--color-fg)]'}`}
                 >
-                  {o.l}
+                  {o.l}{o.v === 'configured' && configuredChannels.length > 0 ? ` · ${configuredChannels.length}곳` : ''}
                 </button>
               ))}
             </div>
             {target === 'blog_insta' && (
               <p className="mt-1.5 text-[10.5px] text-[var(--color-fg-4)]">인스타 캡션·해시태그까지 인스타 말투로 함께 만들어요.</p>
             )}
+            {target === 'configured' && channels.length > 0 && (
+              <p className="mt-1.5 text-xs text-[var(--color-fg-2)]">
+                {channels.map(id => CHANNELS.find(channel => channel.id === id)?.name).join(' · ')}용 초안만 저장해요. 게시하려면 직접 확인해주세요.
+              </p>
+            )}
+            {!configuredChannels.length && <p className="mt-1.5 text-xs">채널 설정을 읽지 못했어요. 새로고침 후 다시 확인해주세요.</p>}
 
             <button
               type="button"
               onClick={generate}
-              disabled={loading}
+              disabled={loading || !channels.length}
               className="btn-primary mt-3 w-full rounded-full py-2.5 text-[13px] font-medium disabled:opacity-60"
             >
               {loading ? '초안을 만드는 중…' : '생성하기'}
             </button>
 
-            {error && <p role="alert" className="mt-2.5 text-[11.5px] leading-relaxed text-[var(--color-bad)]">{error}</p>}
-          </div>
+            {error && <p role="alert" className="mt-2.5 text-[11.5px] leading-relaxed text-[var(--color-bad)]">
+              {error} <Link href="/posts" className="underline">글 목록 보기</Link>
+            </p>}
+          </fieldset>
         </>
       )}
     </div>

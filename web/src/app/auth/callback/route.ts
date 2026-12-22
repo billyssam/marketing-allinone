@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
-import { safeAuthRedirect } from '@shared/auth-redirect';
+import { authCallbackPath } from '@shared/auth-link';
+import { appOrigin } from '@shared/request-origin';
 
 /**
  * OAuth·이메일 링크 콜백.
@@ -14,16 +15,14 @@ import { safeAuthRedirect } from '@shared/auth-redirect';
  *    → 해시를 읽을 수 있는 클라이언트 화면으로 넘긴다(리다이렉트해도 해시는 보존된다).
  */
 export async function GET(request: NextRequest) {
-  const { searchParams, origin } = new URL(request.url);
-  const code = searchParams.get('code');
-  const next = safeAuthRedirect(searchParams.get('next'));
-
-  if (code) {
+  const { searchParams } = new URL(request.url);
+  const origin = appOrigin(request);
+  const path = await authCallbackPath(searchParams, async (code) => {
     const supabase = await createClient();
-    const { error } = await supabase.auth.exchangeCodeForSession(code);
-    if (!error) return NextResponse.redirect(`${origin}${next}`);
-    return NextResponse.redirect(`${origin}/login?error=auth`);
-  }
-  // code가 없다 = 해시 토큰일 가능성 → 클라이언트가 처리하게 넘긴다
-  return NextResponse.redirect(`${origin}/auth/finish?next=${encodeURIComponent(next)}`);
+    return supabase.auth.exchangeCodeForSession(code);
+  });
+  const response = NextResponse.redirect(origin + path);
+  response.headers.set('Cache-Control', 'private, no-store');
+  response.headers.set('Referrer-Policy', 'no-referrer');
+  return response;
 }

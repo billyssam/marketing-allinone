@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/server';
 import { getPreparePost } from '@/lib/posts';
-import { canConfirmPublication, publicationUrl } from '@shared/publication-proof';
+import { prepareMode, publicationUrl, writePostVersion, validPostVersion, POST_CONFLICT } from '@shared/publication-proof';
 import { sameOriginRequest } from '@shared/request-origin';
 
 export const runtime = 'nodejs';
@@ -20,7 +21,7 @@ export async function POST(req: NextRequest) {
   const { data: { user }, error: authError } = await supabase.auth.getUser();
   if (authError || !user) return NextResponse.json({ error: '로그인이 필요해요' }, { status: 401 });
   if (!sameOriginRequest(req)) return NextResponse.json({ error: '요청을 확인해주세요' }, { status: 403 });
-  let body: { post?: string; confirmed?: boolean; externalUrl?: unknown } = {};
+  let body: { post?: string; confirmed?: boolean; externalUrl?: unknown; updatedAt?: unknown } = {};
   try {
     body = await req.json();
   } catch {
@@ -32,31 +33,25 @@ export async function POST(req: NextRequest) {
   }
 
   if (body.confirmed !== true) return NextResponse.json({ error: '실제 게시 후 완료를 확인해주세요' }, { status: 400 });
+  if (!validPostVersion(body.updatedAt)) return NextResponse.json({ error: POST_CONFLICT }, { status: 409 });
   const { data: post, error: readError } = await supabase.from('posts')
-    .select('id,status,channel,metadata').eq('id', postId).maybeSingle();
+    .select('id,status,channel,metadata,updated_at').eq('id', postId).maybeSingle();
   if (readError) return NextResponse.json({ error: '초안 상태를 확인하지 못했어요' }, { status: 500 });
   if (!post) return NextResponse.json({ error: '초안을 찾을 수 없습니다' }, { status: 404 });
-  if (post.metadata?.reviewRequired) return NextResponse.json({ error: '초안을 먼저 검토하고 수정해주세요.' }, { status: 409 });
+  if (post.updated_at !== body.updatedAt || prepareMode(post.status, post.metadata?.reviewRequired) !== 'copy') {
+    return NextResponse.json({ error: POST_CONFLICT }, { status: 409 });
+  }
   const externalUrl = publicationUrl(body.externalUrl, post.channel);
   if (externalUrl === null) return NextResponse.json({ error: '해당 채널의 HTTPS 게시물 주소를 입력해주세요' }, { status: 400 });
-  if (post.status === 'published') return NextResponse.json({ ok: true, updated: false });
-  if (!canConfirmPublication(post.status)) return NextResponse.json({ error: '이 초안은 게시 확인으로 바꿀 수 없어요' }, { status: 409 });
   const at = new Date().toISOString();
-  const { data, error } = await supabase
-    .from('posts')
-    .update({ status: 'published', published_at: at, external_url: externalUrl || null,
-      metadata: { ...post.metadata, publicationProof: { mode: 'owner_confirmed', at } } })
-    .eq('id', postId)
-    .in('status', ['draft', 'ready', 'sent_to_owner'])
-    .select('id')
-    .maybeSingle();
-  if (error) return NextResponse.json({ error: '게시 확인을 저장하지 못했어요' }, { status: 500 });
-
-  // 읽기와 갱신 사이에 상태가 바뀌면 성공으로 숨기지 않는다.
-  if (!data) {
-    return NextResponse.json({ error: '초안 상태가 바뀌었어요. 새로고침해주세요' }, { status: 409 });
-  }
-  return NextResponse.json({ ok: true, updated: Boolean(data) });
+  const result = await writePostVersion(supabase, postId, post, body.updatedAt, {
+    status: 'published', published_at: at, external_url: externalUrl || null,
+    metadata: { ...post.metadata, publicationProof: { mode: 'owner_confirmed', at } },
+  });
+  if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.conflict ? 409 : 500 });
+  revalidatePath('/posts');
+  revalidatePath('/dashboard');
+  return NextResponse.json({ ...result, updated: true });
 }
 
 export async function GET(req: NextRequest) {
@@ -79,6 +74,7 @@ export async function GET(req: NextRequest) {
       bodyPlain: '대청호의 물길을 따라 굽이굽이 시골길을 달리다 보면, 문득 따뜻한 온기가 그리워지는 순간이 있습니다.',
       tags: ['옥천카페', '대청호카페', '옥천안내면카페', '쿵더쿵카페', '수제대추차'],
       status: 'draft',
+      updatedAt: new Date().toISOString(),
     });
   }
 
@@ -89,6 +85,9 @@ export async function GET(req: NextRequest) {
 
   try {
     const draft = await getPreparePost(supabase, postId);
+    if (draft === 'unavailable') {
+      return NextResponse.json({ error: '이 글은 붙여넣을 수 없어요. 목록에서 상태를 확인해주세요.' }, { status: 409 });
+    }
     if (!draft) {
       return NextResponse.json({ error: '초안을 찾을 수 없습니다', postId }, { status: 404 });
     }

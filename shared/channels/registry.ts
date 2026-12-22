@@ -199,7 +199,8 @@ const POST_TO_CHANNEL = Object.fromEntries(
 ) as Record<string, ChannelId>;
 
 export function channelIdOfPost(postChannel: string): ChannelId | undefined {
-  return POST_TO_CHANNEL[postChannel];
+  return Object.prototype.hasOwnProperty.call(POST_TO_CHANNEL, postChannel)
+    ? POST_TO_CHANNEL[postChannel] : undefined;
 }
 
 /**
@@ -210,7 +211,7 @@ export function channelIdOfPost(postChannel: string): ChannelId | undefined {
 export function contentChannelsFor(connectedIds: string[]): ChannelId[] {
   const set = new Set<ChannelId>(['naver_blog']);
   for (const id of connectedIds) {
-    if (id in CHANNEL_TO_POST) set.add(id as ChannelId);
+    if (Object.prototype.hasOwnProperty.call(CHANNEL_TO_POST, id)) set.add(id as ChannelId);
   }
   return [...set];
 }

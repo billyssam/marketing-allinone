@@ -25,6 +25,11 @@ const nextConfig: NextConfig = {
   async headers() {
     return [
       { source: '/:path*', headers: securityHeaders },
+      // Route-level Referrer-Policy may be superseded by the general headers above.
+      ...['/auth/:path*', '/api/connect/:channel/callback', '/reset-password'].map(source => ({
+        source, headers: [{ key: 'Referrer-Policy', value: 'no-referrer' }],
+      })),
+      { source: '/api/connect/facebook/select', headers: [{ key: 'Referrer-Policy', value: 'same-origin' }] },
       // 서비스 워커는 항상 최신을 받아야 배포가 즉시 반영된다(캐시된 옛 SW가 남지 않게)
       {
         source: '/sw.js',

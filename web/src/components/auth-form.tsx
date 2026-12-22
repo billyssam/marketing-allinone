@@ -15,6 +15,7 @@ export function AuthForm({ mode, providers = [] }: { mode: 'login' | 'signup'; p
   const socialSoon = notice === 'social-soon';
   const checkEmail = notice === 'check-email';
   const resetSent = notice === 'reset-sent';
+  const authFailed = mode === 'login' && params.has('error');
   const soonLabel = PROVIDER_LABEL[params.get('p') ?? ''] ?? '소셜';
 
   return (
@@ -35,15 +36,21 @@ export function AuthForm({ mode, providers = [] }: { mode: 'login' | 'signup'; p
         </div>
       )}
 
+      {authFailed && (
+        <p role="alert" className="mt-6 text-[13px] text-[var(--color-bad)]">
+          로그인을 완료하지 못했어요. 다시 시도하거나 이메일로 로그인해주세요.
+        </p>
+      )}
+
       {checkEmail && (
         <div className="mt-6 rounded-xl border border-[var(--color-good)] bg-[var(--color-panel-2)] p-3.5 text-[12.5px] text-[var(--color-fg-2)]">
-          <b className="text-[var(--color-good)]">확인 메일을 보냈어요.</b> 메일함(스팸함 포함)의 링크를 누르면 가입이 완료됩니다.
+          <b className="text-[var(--color-good)]">메일함을 확인해주세요.</b> 확인 메일이 오면 가입을 요청한 브라우저에서 가장 최근 링크를 열어주세요. 이미 가입하셨다면 로그인해주세요.
         </div>
       )}
 
       {resetSent && (
         <div className="mt-6 rounded-xl border border-[var(--color-good)] bg-[var(--color-panel-2)] p-3.5 text-[12.5px] leading-relaxed text-[var(--color-fg-2)]">
-          <b className="text-[var(--color-good)]">재설정 링크를 보냈어요.</b> 메일함(스팸함 포함)에서 링크를 누르면 새 비밀번호를 정할 수 있어요.
+          <b className="text-[var(--color-good)]">재설정 요청을 접수했어요.</b> 가입한 주소라면 메일함과 스팸함을 확인하고 요청한 브라우저에서 가장 최근 링크를 열어주세요.
         </div>
       )}
 

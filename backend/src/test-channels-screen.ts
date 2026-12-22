@@ -8,6 +8,7 @@
  *
  * 사용법: npx tsx src/test-channels-screen.ts --url=https://marketing-allinone.vercel.app
  */
+import { runScreen, screenLogin, screenOrigin, type ScreenOwner } from './screen-fixture.js';
 import { config as loadEnv } from 'dotenv';
 import { resolve } from 'node:path';
 import { createClient } from '@supabase/supabase-js';
@@ -16,8 +17,7 @@ import { chromium, type Page } from 'playwright';
 loadEnv({ path: resolve(process.cwd(), '../web/.env.local'), quiet: true });
 loadEnv({ quiet: true });
 
-const BASE = process.argv.find((a) => a.startsWith('--url='))?.split('=')[1] ?? 'http://localhost:3500';
-const OWNER = { email: 'channels-test@example.com', store: '채널검증 매장' };
+const BASE = screenOrigin(process.argv.find(a => a.startsWith('--url='))?.slice(6) ?? 'http://localhost:3500');
 const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE_KEY!, {
   auth: { persistSession: false },
 });
@@ -39,65 +39,36 @@ async function text(page: Page, waitMs = 15_000): Promise<string> {
   return out;
 }
 
-async function cleanup() {
-  const { data: stores } = await sb.from('stores').select('id').eq('name', OWNER.store);
-  for (const s of stores ?? []) {
-    for (const t of ['posts', 'reviews', 'regulars', 'channel_connections']) {
-      await sb.from(t).delete().eq('store_id', s.id);
-    }
-    await sb.from('stores').delete().eq('id', s.id);
-  }
-  const { data: users } = await sb.auth.admin.listUsers({ page: 1, perPage: 200 });
-  for (const u of users?.users ?? []) if (u.email === OWNER.email) await sb.auth.admin.deleteUser(u.id);
-}
-
-async function main() {
-  if (process.argv.includes('--cleanup-only')) { await cleanup(); console.log('정리 완료'); return; }
-  await cleanup();
-
-  const { data: created, error } = await sb.auth.admin.createUser({
-    email: OWNER.email, password: 'ChanTest!2026', email_confirm: true,
-  });
-  if (error || !created?.user) throw new Error(`계정 생성 실패: ${error?.message}`);
-  const { data: store } = await sb.from('stores').insert({
-    owner_id: created.user.id, name: OWNER.store, industry_id: 'cafe',
-    onboarded_at: new Date().toISOString(),
-  }).select('id').single();
-
-  // 실적이 화면 숫자와 맞는지 보려고 **정확한 개수**를 심는다: 블로그 만든 글 5 · 올린 글 2
+async function main(owner: ScreenOwner) {
+  const store = { id: owner.storeId };
+  // 실적이 화면 숫자와 맞는지 보려고 **정확한 개수**를 심는다: 블로그 만든 글 5 · 게시 기록 2
   const rows = Array.from({ length: 5 }, (_, i) => ({
-    store_id: store!.id, channel: 'blog',
+    store_id: store.id, channel: 'blog',
     title: `채널검증 ${i}`, body_html: `<p>${'가'.repeat(200)}</p>`, body_plain: '가'.repeat(200),
     status: i < 2 ? 'published' : 'draft',
     published_at: i < 2 ? new Date().toISOString() : null,
   }));
-  await sb.from('posts').insert(rows);
+  const { error } = await sb.from('posts').insert(rows);
+  if (error) throw new Error('채널 QA 초안 준비 실패');
 
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'ko-KR' });
   const page = await ctx.newPage();
 
   try {
-    const { data: link } = await sb.auth.admin.generateLink({
-      type: 'recovery', email: OWNER.email,
-      options: { redirectTo: `${BASE}/auth/callback?next=/channels` },
-    });
-    await page.goto(link!.properties!.action_link, { waitUntil: 'domcontentloaded' });
-    await page.waitForURL(/\/channels/, { timeout: 30_000 }).catch(() => {});
-    await page.waitForTimeout(2500);
-    if (!page.url().includes('/channels')) await page.goto(`${BASE}/channels`, { waitUntil: 'domcontentloaded' });
+    await screenLogin(page, BASE, '/channels', owner);
     const screen = await text(page);
     if (/로그인하세요/.test(screen)) throw new Error('로그인 실패 — 이후 판정이 무의미');
 
     // ① 행동별로 묶였는가 — 우리 분류(유입/판매/재방문/광고)가 아니라
     check('행동별로 묶여 있다', /초안을 준비합니다/.test(screen) && /키를 넣으면 열립니다/.test(screen) && /아직 못 엽니다/.test(screen),
-      /초안을 준비합니다/.test(screen) ? '세 그룹 모두 보임' : `그룹이 안 보인다: ${screen.slice(0, 100)}`);
+      '초안·키 등록·준비 중 그룹 확인');
     check('우리 분류로 묶여 있지 않다', !/유입 · 손님을 데려온다/.test(screen),
       /유입 · 손님을 데려온다/.test(screen) ? '옛 분류가 남아 있다' : '옛 분류 없음');
 
     // ② 실적이 DB와 같은가 — "연결됨"이라고 적고 0건이면 그게 보여야 한다
-    check('블로그 실적이 DB와 같다', /만든 글 5 · 올림 2/.test(screen),
-      /만든 글 5 · 올림 2/.test(screen) ? '만든 글 5 · 올림 2' : `화면: ${/만든 글[^·]*·[^ ]* \d+/.exec(screen)?.[0] ?? '표시 없음'}`);
+    check('블로그 실적이 DB와 같다', /만든 글 5 · 게시 기록 2/.test(screen),
+      /만든 글 5 · 게시 기록 2/.test(screen) ? '만든 글 5 · 게시 기록 2' : '게시 기록 수치 불일치');
 
     // ③ 못 여는 이유가 적혀 있는가 — "준비 중"으로 뭉뚱그리면 안 된다
     const vague = (screen.match(/아직 준비 중이에요/g) ?? []).length;
@@ -125,8 +96,9 @@ async function main() {
       const sheet = await text(page);
       check('발급처로 바로 갈 수 있다', /발급받기/.test(sheet),
         /발급받기/.test(sheet) ? '발급 링크 있음' : '어디서 받는지 안 알려준다');
-      check('비밀번호가 아니라고 못 박는다', /비밀번호가 아니라/.test(sheet),
-        /비밀번호가 아니라/.test(sheet) ? '안심 문구 있음' : '무엇을 넣는 건지 불안하다');
+      check('등록 정보의 용도와 해제 또는 승인 절차가 보인다',
+        /발급받은 키로 매출과 주문을 확인해요.*발급처에서 언제든 해제|채널 정보만 저장해요.*템플릿 승인을 별도로 확인/.test(sheet),
+        '실제 고객 안내 문구 확인');
       await page.getByRole('button', { name: '나중에', exact: true }).last().click();
     }
 
@@ -137,19 +109,22 @@ async function main() {
     await page.getByRole('link', { name: '설치 방법 보기' }).click();
     await page.getByRole('link', { name: /PC 크롬 확장(?: \d+\.\d+\.\d+)? 내려받기/ }).waitFor({ state: 'visible' });
     const downloadHref = await page.getByRole('link', { name: /PC 크롬 확장(?: \d+\.\d+\.\d+)? 내려받기/ }).getAttribute('href');
-    const download = downloadHref ? await page.request.get(new URL(downloadHref, BASE).toString()) : null;
+    const downloadUrl = downloadHref ? new URL(downloadHref, BASE) : null;
+    const download = downloadUrl?.origin === BASE ? await page.request.get(downloadUrl.href, { maxRedirects: 0 }) : null;
     check('확장 설치 파일을 실제로 받을 수 있다',
       Boolean(download?.ok() && download.headers()['content-type']?.includes('zip')),
       download?.ok() ? 'ZIP 다운로드 정상' : '설치 파일을 받을 수 없음');
 
   } finally {
     await browser.close();
-    if (!process.argv.includes('--keep')) await cleanup();
   }
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${'━'.repeat(56)}\n검증 ${results.length}건 · 통과 ${results.length - failed.length} · 실패 ${failed.length}`);
-  if (failed.length) process.exit(1);
+  if (failed.length) process.exitCode = 1;
 }
 
-main().catch((e) => { console.error('검증 실패:', e instanceof Error ? e.message : e); process.exit(1); });
+runScreen(sb, 'channels', main).catch(() => {
+  console.error('검증 실패 — QA 준비, 로그인, 화면 또는 정리 결과를 확인하세요.');
+  process.exitCode = 1;
+});

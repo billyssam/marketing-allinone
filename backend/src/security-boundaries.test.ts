@@ -4,6 +4,18 @@ import { safeAuthRedirect } from '../../shared/auth-redirect.js';
 import { publicationUrl, canConfirmPublication } from '../../shared/publication-proof.js';
 import { verifyOAuthIdentity } from '../../shared/channels/oauth-identity.js';
 import { readinessOf } from '../../shared/channels/readiness.js';
+import { contentChannelsFor, channelIdOfPost } from '../../shared/channels/registry.js';
+import { oauthConfigOf } from '../../shared/channels/oauth-config.js';
+
+test('채널과 게시물 매핑은 직접 등록된 키만 사용한다', () => {
+  const unknown = ['__proto__', 'constructor', 'toString', 'valueOf'];
+  assert.deepEqual(contentChannelsFor([...unknown, 'instagram', 'instagram']), ['naver_blog', 'instagram']);
+  assert.equal(channelIdOfPost('google_gbp'), 'google_business');
+  for (const name of unknown) {
+    assert.equal(channelIdOfPost(name), undefined);
+    assert.equal(oauthConfigOf(name), undefined);
+  }
+});
 
 test('로그인 후 초안 주소와 query를 유지한다', () => {
   assert.equal(safeAuthRedirect('/prepare?post=123'), '/prepare?post=123');
@@ -35,9 +47,9 @@ function mockResponses(...responses: Array<object | number>): typeof fetch {
     return typeof value === 'number' ? new Response('{}', { status: value }) : Response.json(value);
   }) as typeof fetch;
 }
-const granted = { data: ['instagram_basic', 'instagram_content_publish', 'pages_show_list'].map(permission => ({ permission, status: 'granted' })) };
+const granted = { data: ['instagram_basic', 'instagram_content_publish', 'pages_show_list', 'pages_read_engagement'].map(permission => ({ permission, status: 'granted' })) };
 test('인스타 실제 권한과 비즈니스 계정이 확인돼야 연결한다', async () => {
-  assert.deepEqual(await verifyOAuthIdentity('instagram', 'token', mockResponses(granted, { data: [{ instagram_business_account: { id: '123' } }] })), { externalId: '123' });
+  assert.deepEqual(await verifyOAuthIdentity('instagram', 'token', mockResponses(granted, { data: [{ instagram_business_account: { id: '123' }, tasks: ['MANAGE'] }] })), { externalId: '123' });
 });
 test('권한 거부·계정 없음·여러 계정·HTTP 실패를 성공으로 처리하지 않는다', async () => {
   await assert.rejects(verifyOAuthIdentity('instagram', 'token', mockResponses({ data: [] })));

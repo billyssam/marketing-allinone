@@ -24,6 +24,7 @@ export const PLATFORM_MAX: Partial<Record<ChannelId, number>> = {
  * 문장부호(. ! ? ~ 요., 줄바꿈)를 우선 경계로, 없으면 공백, 그래도 없으면 하드 컷+말줄임.
  */
 export function clampCaption(text: string, max: number): string {
+  if (max <= 0) return '';
   if (text.length <= max) return text;
   const cut = text.slice(0, max);
   // 마지막 문장 끝 후보 (한국어 종결 포함)
@@ -35,7 +36,9 @@ export function clampCaption(text: string, max: number): string {
   }
   if (best > max * 0.6) return cut.slice(0, best).trim();
   const sp = cut.lastIndexOf(' ');
-  return (sp > max * 0.6 ? cut.slice(0, sp) : cut).trim() + '…';
+  // Reserve one unit for the ellipsis and never split an emoji surrogate pair.
+  const tail = cut.slice(0, sp > max * 0.6 ? sp : max - 1).replace(/[\uD800-\uDBFF]$/, '');
+  return tail.trim() + '…';
 }
 
 /** 채널 하드 리밋으로 캡션 정리(리밋 없으면 원문 유지) */
@@ -48,10 +51,10 @@ export function clampForChannel(channel: ChannelId, text: string): string {
  * 사실 날조 조기 경보 — 재작성본에 원본에 없던 숫자가 생겼는지.
  * 주소·가격·전화는 전부 숫자라, 원본에 없는 2자리 이상 숫자는 지어낸 값일 확률이 높다.
  * (실측 사고: 재작성이 "…로 123"을 "…로 2330"으로 변형 → 손님이 못 찾아오는 주소 발행)
- * 차단하지 않고 경고만 한다 — 날짜·시간 등 정상 신규 숫자도 있어 오탐 여지가 있기 때문.
+ * 재작성에서만 생긴 숫자는 원문 기반 버전으로 되돌린다.
  */
 export function fabricatedNumbers(master: string, rewritten: string): string[] {
-  const nums = (s: string) => new Set((s.match(/\d[\d,]+/g) ?? []).map((n) => n.replace(/,/g, '')));
+  const nums = (s: string) => new Set((s.normalize('NFKC').replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1').match(/\d{2,}/g) ?? []));
   const from = nums(master);
   return [...nums(rewritten)].filter((n) => !from.has(n));
 }
